@@ -247,6 +247,23 @@ def apply_engine(engine: str) -> bool:
     return want
 
 
+def add_dedup_mode_arg(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--dedup-mode", choices=("rank", "server"), default="rank",
+        help="Deduplicate by rank or by a group of eight ranks (requires URMA).",
+    )
+
+
+def validate_dedup_mode(dedup_mode: str, use_udma: bool, ranks: int) -> None:
+    if dedup_mode != "server":
+        return
+    from npu_patch.planning import RANKS_PER_SERVER
+
+    local_ranks = min(ranks, int(os.environ.get("LOCAL_WORLD_SIZE", ranks)))
+    if not use_udma or ranks % RANKS_PER_SERVER or local_ranks % RANKS_PER_SERVER:
+        raise SystemExit("--dedup-mode server requires URMA and complete eight-rank servers")
+
+
 def add_common_args(parser: argparse.ArgumentParser) -> None:
     """Arguments shared by all benchmarks."""
     add_engine_args(parser)

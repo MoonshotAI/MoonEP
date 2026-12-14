@@ -4,18 +4,31 @@
 The dispatch result stays in Buffer's symmetric storage and is passed to
 ``Buffer.combine`` in zero-copy mode. The combine launcher selects UDMA through
 ``ASCEND_MOONEP_COMBINE_USE_UDMA``. Therefore this test covers the framework-level
-dispatch and UDMA combine path as one operation chain.
+dispatch and UDMA combine path as one operation chain. Dispatch routing is
+generated on CPU. In server dedup mode the combine execution plan is a v6
+structure (ring pages + workspace mirrors) and is built by the metadata-only
+planning kernel via ``Buffer.prepare_combine_plan``; rank dedup uses the legacy
+combine and does not consume an execution plan.
 
 Golden result (there is no expert computation between the two operations):
 
 * every token is dispatched K times, so combined hidden is ``K * hidden``;
 * every route weight is gathered back to its original ``[S, K]`` position.
 
+``--traffic-only`` emits the CPU golden payload by directed rank pair as CSV.
+The estimate counts BF16 hidden rows and FP32 route weights, excluding protocol
+metadata, padding, doorbells and synchronization traffic.
+
 Examples:
 
   python test_npu/urma/test_dispatch_combine_udma_joint.py --R 8 --S 16 --K 4 --H 128
   python test_npu/urma/test_dispatch_combine_udma_joint.py --R 8 --S 64 --K 8 --H 128 --no-weights
   python test_npu/urma/test_dispatch_combine_udma_joint.py --prod-shape --max-checks 64
+  python test_npu/urma/test_dispatch_combine_udma_joint.py --R 8 --dedup-mode server
+
+Multi-node: run once on each host with the same --R/--master-addr/--master-port,
+--nproc-per-node 8, and a distinct --node-rank. This script spawns local workers;
+do not wrap it in torchrun. The control plane uses HCCL; payload uses SHMEM UDMA.
 """
 from __future__ import annotations
 
@@ -24,10 +37,8 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from kernel_test_utils import init_shmem
 import argparse
-import os
-import sys
+import csv
 
 import torch
 import torch.distributed as dist
@@ -52,6 +63,70 @@ def validate_joint_args(args) -> None:
     dispatch_test.validate_args(args)
     if args.K > 16:
         raise ValueError("UDMA combine requires K <= 16")
+    if args.max_checks < 0:
+        raise ValueError("max-checks must be nonnegative")
+    if args.R > 1024 or args.R * args.S * args.K >= 2**30:
+        raise ValueError("combine requires R<=1024 and R*S*K<2^30")
+    if not (args.R == 1 or (args.R % 2 == 0 and
+            (args.R <= 8 or (args.R < 128 and args.R % 8 == 0) or
+             (args.R >= 128 and args.R % 16 == 0)))):
+        raise ValueError("unsupported combine world size")
+
+
+def print_cpu_golden_traffic(args) -> None:
+    slots = dispatch_test.num_output_slots(args)
+    raw_dst = dispatch_test.make_raw_destinations(args).to(torch.int64)
+    dest = (raw_dst // slots).reshape(args.R, args.S, args.K)
+    source = torch.arange(args.R).view(-1, 1, 1).expand_as(dest)
+    server = args.dedup_mode == "server"
+    domains = dest // 8 if server else dest
+    primary_index = torch.empty_like(dest)
+    for k in range(args.K):
+        same_domain = domains[..., :k + 1] == domains[..., k:k + 1]
+        primary_index[..., k] = same_domain.to(torch.int64).argmax(dim=-1)
+    primary_dest = dest.gather(-1, primary_index)
+    is_primary = primary_index == torch.arange(args.K)
+
+    def pair_counts(sender, receiver):
+        pairs = (sender * args.R + receiver).reshape(-1)
+        counts = torch.bincount(pairs, minlength=args.R * args.R)
+        counts = counts.reshape(args.R, args.R)
+        counts.fill_diagonal_(0)
+        return counts
+
+    dispatch_hidden = pair_counts(source[is_primary], dest[is_primary])
+    weight_values = pair_counts(source, dest)
+    if args.no_weights:
+        weight_values.zero_()
+    dispatch_forward = torch.zeros_like(dispatch_hidden)
+    combine_relay = torch.zeros_like(dispatch_hidden)
+    combine_direct = is_primary
+    if server:
+        secondary = ~is_primary
+        dispatch_forward = pair_counts(primary_dest[secondary], dest[secondary])
+        # Same-server sources gather all routes directly. For a remote source,
+        # siblings send their contributions to the primary for reduction.
+        remote_group = source // 8 != dest // 8
+        relay = secondary & remote_group
+        combine_relay = pair_counts(dest[relay], primary_dest[relay])
+        combine_direct = ~relay
+    combine_hidden = pair_counts(dest[combine_direct], source[combine_direct])
+
+    writer = csv.writer(sys.stdout, lineterminator="\n")
+    writer.writerow(("dedup_mode", "stage", "sender_rank", "receiver_rank", "scope",
+                     "hidden_rows", "relay_hidden_rows", "weight_values", "payload_bytes"))
+    for stage, direct, relay, weights in (
+        ("dispatch", dispatch_hidden, dispatch_forward, weight_values),
+        ("combine", combine_hidden, combine_relay, weight_values.T),
+    ):
+        for sender, receiver in torch.nonzero(direct + relay + weights).tolist():
+            hidden_rows = int(direct[sender, receiver])
+            relay_rows = int(relay[sender, receiver])
+            weight_count = int(weights[sender, receiver])
+            scope = "same-server" if sender // 8 == receiver // 8 else "cross-server"
+            payload = (hidden_rows + relay_rows) * args.H * 2 + weight_count * 4
+            writer.writerow((args.dedup_mode, stage, sender, receiver, scope,
+                             hidden_rows, relay_rows, weight_count, payload))
 
 
 def check_precision(
@@ -118,6 +193,7 @@ def run_rank(local_rank: int, args) -> None:
     os.environ["ASCEND_MOONEP_COMBINE_USE_UDMA"] = "1"
 
     import torch_npu
+    from kernel_test_utils import init_shmem
     from npu_patch._device import local_device_index
     from npu_patch import Buffer, ShmemRuntime
     # The dedicated ``npu_patch.dispatch_udma`` module was removed; the
@@ -163,7 +239,14 @@ def run_rank(local_rank: int, args) -> None:
             args.R,
             B=B,
             explicitly_destroy=True,
+            dispatch_use_udma=True,
+            combine_use_udma=True,
+            dedup_mode=args.dedup_mode,
         )
+        ctx = buffer._require_ctx()
+        if not (ctx.get("_dispatch_use_udma", False)
+                and ctx.get("_combine_use_udma", False)):
+            raise RuntimeError("Joint test requires both UDMA dispatch and UDMA combine")
         if not ShmemRuntime.is_initialized():
             init_shmem(args=args, 
                 group=None,
@@ -175,7 +258,11 @@ def run_rank(local_rank: int, args) -> None:
         ctx = buffer._require_ctx()
         ctx["active_qp_count"] = UDMA_QP_COUNT
 
-        hidden_cpu = dispatch_test.make_hidden(rank, args)
+        # Bounded binary fractions keep every K<=16 partial sum exact in BF16;
+        # the K*hidden oracle therefore does not depend on reduction grouping.
+        token = torch.arange(args.S, dtype=torch.int64)[:, None]
+        dimension = torch.arange(args.H, dtype=torch.int64)[None, :]
+        hidden_cpu = ((rank * 5 + token * 3 + dimension) % 8).float().div(16).to(torch.bfloat16)
         hidden = hidden_cpu.to(device=f"npu:{device_id}")
         route_weights = (
             dispatch_test.make_weights(rank, args).to(
@@ -185,6 +272,11 @@ def run_rank(local_rank: int, args) -> None:
             else None
         )
         plan = make_comm_plan(args, rank, hidden.device)
+        if args.dedup_mode == "server":
+            buffer.prepare_combine_plan(plan)
+        print(f'[rank {rank}] golden dispatch plan ready; '
+              f'combine_plan={"kernel" if args.dedup_mode == "server" else "none"} '
+              f'dedup={args.dedup_mode}', flush=True)
 
         ShmemRuntime.barrier()
         launch_dispatch(ctx, hidden, route_weights, plan)
@@ -225,7 +317,7 @@ def run_rank(local_rank: int, args) -> None:
         check_idx = select_token_indices(args.S, args.max_checks, args.seed)
         golden_hidden = (hidden_cpu.float() * float(args.K)).to(torch.bfloat16)
         hidden_stats = check_precision(
-            hidden_sk[check_idx], golden_hidden[check_idx]
+            hidden_sk.cpu()[check_idx], golden_hidden[check_idx]
         )
         print(
             f"[rank {rank}] UDMA joint hidden: ok={hidden_stats['ok']} "
@@ -245,7 +337,7 @@ def run_rank(local_rank: int, args) -> None:
             if route_weights_sk is None:
                 raise AssertionError("UDMA combine did not return route weights")
             weight_stats = check_precision(
-                route_weights_sk[check_idx], route_weights[check_idx]
+                route_weights_sk.cpu()[check_idx], route_weights.cpu()[check_idx]
             )
             print(
                 f"[rank {rank}] UDMA joint weights: ok={weight_stats['ok']} "
@@ -316,6 +408,9 @@ def parse_args():
         help="token rows to check; 0 means all (prod-shape default: 64)",
     )
     parser.add_argument("--no-weights", action="store_true")
+    parser.add_argument("--traffic-only", action="store_true",
+                        help="Print the CPU golden inter-rank payload as CSV and exit.")
+    parser.add_argument('--dedup-mode', choices=('rank', 'server'), default='rank')
     parser.add_argument(
         "--prod-shape",
         action="store_true",
@@ -328,7 +423,8 @@ def main() -> int:
     args = parse_args()
     # Compatibility fields consumed by dispatch_test.validate_args.
     args.mode = "kernel"
-    args.bootstrap = "uid"
+    args.plan_source = 'golden'
+    args.bootstrap = "ipport" if args.nproc_per_node and args.R > args.nproc_per_node else "uid"
     args.shmem_ip_port = ""
     args.profile = False
     args.profile_iters = 1
@@ -347,11 +443,15 @@ def main() -> int:
         args.max_checks = 0
 
     validate_joint_args(args)
+    if args.traffic_only:
+        print_cpu_golden_traffic(args)
+        return 0
     local_count = dispatch_test.local_process_count(args)
     print(
         f"UDMA dispatch+combine joint: R={args.R} S={args.S} H={args.H} "
         f"K={args.K} E={dispatch_test.num_experts(args)} "
-        f"weights={not args.no_weights} plan_mode={args.plan_mode} "
+        f"weights={not args.no_weights} plan_mode={args.plan_mode} dedup_mode={args.dedup_mode} "
+        f"combine_plan={'kernel' if args.dedup_mode == 'server' else 'none'} "
         f"qp_count={UDMA_QP_COUNT} max_checks={args.max_checks or 'all'}",
         flush=True,
     )

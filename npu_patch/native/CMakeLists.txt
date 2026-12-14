@@ -160,5 +160,27 @@ ascend_moonep_add_kernel_library(
         ${ASCEND_MOONEP_ARCH_DEFINITIONS}
 )
 
+if(ASCEND_MOONEP_UDMA)
+    # Keep the rank and server implementations in separate unity builds.
+    # Their device kernels use overlapping file-local helper names.
+    ascend_moonep_add_kernel_library(
+        ascend_moonep_kernels_server_dedup
+        SOURCES
+            kernels/moonep_combine_udma_server_dedup.cpp
+            kernels/moonep_dispatch_udma_server_dedup.cpp
+            kernels/planning_server_dedup.cpp
+        INCLUDES
+            include
+            kernels
+            ../3rdparty/catlass/include
+            ../3rdparty/catlass
+        COMPILE_DEFINITIONS
+            CATLASS_ARCH=${ASCEND_MOONEP_CATLASS_ARCH}
+            ${ASCEND_MOONEP_ARCH_DEFINITIONS}
+    )
+
+    message(STATUS "ascend-moonep server-dedup kernel library: ${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/libascend_moonep_kernels_server_dedup.so")
+endif()
+
 message(STATUS "ascend-moonep kernel library: ${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/libascend_moonep_kernels.so")
 message(STATUS "SHMEM installation: ${SHMEM_HOME_PATH}")

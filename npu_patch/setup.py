@@ -16,8 +16,10 @@ Two mutually exclusive build paths:
 
 2. Ascend / NPU (when an Ascend toolchain is detected): compiles the
    vendored `npu_patch._C` extension from `npu_patch/native/csrc/` and
-   links the AscendC kernel library (`npu_patch/lib/libascend_moonep_kernels.so`)
-   built by `npu_patch/scripts/build_base.sh` (wrapper: `build_a5.sh`). The GPU
+   links the AscendC kernel libraries
+   (`npu_patch/lib/libascend_moonep_kernels.so` and
+   `npu_patch/lib/libascend_moonep_kernels_server_dedup.so` on Ascend950) built by
+   `npu_patch/scripts/build_base.sh` (wrapper: `build_a5.sh`). The GPU
    logic is unchanged.
 
 The backend is selected at build time by `_is_ascend_build()`: it prefers an
@@ -85,11 +87,17 @@ def _npu_extension():
     kernel_lib_dir = Path(
         os.environ.get("ASCEND_MOONEP_KERNEL_LIB_DIR", ROOT / "npu_patch" / "lib")
     )
-    if not (kernel_lib_dir / "libascend_moonep_kernels.so").exists():
-        raise RuntimeError(
-            f"Kernel library not found in {kernel_lib_dir}. Run "
-            "npu_patch/scripts/build_base.sh -soc_type <SOC_TYPE> first."
-        )
+    use_udma = os.environ.get("ASCEND_MOONEP_UDMA", "0").strip() == "1"
+    kernel_libraries = ["ascend_moonep_kernels"]
+    if use_udma:
+        kernel_libraries.append("ascend_moonep_kernels_server_dedup")
+    for library in kernel_libraries:
+        kernel_lib = f"lib{library}.so"
+        if not (kernel_lib_dir / kernel_lib).exists():
+            raise RuntimeError(
+                f"Kernel library {kernel_lib} not found in {kernel_lib_dir}. Run "
+                "npu_patch/scripts/build_base.sh -soc_type <SOC_TYPE> first."
+            )
     torch_npu_root = Path(torch_npu.__file__).resolve().parent
     native = ROOT / "npu_patch" / "native"
 
@@ -152,7 +160,7 @@ def _npu_extension():
     ]
     # Pass the build script's UDMA flag to the C++ extension.
     define_macros = []
-    if os.environ.get("ASCEND_MOONEP_UDMA", "0").strip() == "1":
+    if use_udma:
         define_macros.append(("ASCEND_MOONEP_UDMA", "1"))
     # Product architecture macro for acl_shared_buffer.cpp's VMM export path
     # (A2 -> SHMEM does V2 DEFAULT; A3/A5 -> pre-export Fabric V2). build_base.sh
@@ -170,7 +178,7 @@ def _npu_extension():
         define_macros=define_macros,
         include_dirs=include_dirs,
         library_dirs=library_dirs,
-        libraries=["ascend_moonep_kernels", "torch_npu", "ascendcl", "runtime", "shmem", "dl"],
+        libraries=kernel_libraries + ["torch_npu", "ascendcl", "runtime", "shmem", "dl"],
         extra_compile_args=["-O2", "-std=c++20"],
         extra_link_args=["-Wl,-rpath,$ORIGIN/lib"]
         + [f"-Wl,-rpath,{path}" for path in rpath_dirs],

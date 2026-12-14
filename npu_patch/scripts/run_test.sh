@@ -4,6 +4,7 @@
 # Usage (the script locates itself; run from the repo root):
 #   bash npu_patch/scripts/run_test.sh                       # mte/ubmem engine (default)
 #   bash npu_patch/scripts/run_test.sh --use_urma            # urma engine (A5/Ascend950 only)
+#   bash npu_patch/scripts/run_test.sh --use_urma --dedup-mode server
 #   bash npu_patch/scripts/run_test.sh --soc_type Ascend910_93  # A3
 #   BUILD=1 bash npu_patch/scripts/run_test.sh               # rebuild _C before running tests
 #   NPROC=4 RANK_N=4 bash npu_patch/scripts/run_test.sh      # set card count
@@ -62,10 +63,16 @@ cd "$REPO_ROOT"
 # Args / environment
 # ---------------------------------------------------------------------------
 USE_URMA=0
+DEDUP_MODE=rank
 SOC_TYPE="${SOC_TYPE:-Ascend950}"
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --use_urma) USE_URMA=1; shift ;;
+        --dedup-mode)
+            case "${2:-}" in
+                rank|server) DEDUP_MODE="$2"; shift 2 ;;
+                *) echo "[ERROR] --dedup-mode requires rank or server"; exit 1 ;;
+            esac ;;
         --soc_type|-soc_type)
             if [[ $# -lt 2 ]]; then
                 echo "[ERROR] --soc_type requires a value, for example: --soc_type Ascend950"
@@ -74,7 +81,7 @@ while [[ $# -gt 0 ]]; do
             SOC_TYPE="$2"; shift 2 ;;
         *)
             echo "[ERROR] Unknown argument: $1"
-            echo "Usage: bash npu_patch/scripts/run_test.sh [--use_urma] [--soc_type {Ascend910B|Ascend910_93|Ascend950}]"
+            echo "Usage: bash npu_patch/scripts/run_test.sh [--use_urma] [--dedup-mode rank|server] [--soc_type {Ascend910B|Ascend910_93|Ascend950}]"
             exit 1 ;;
     esac
 done
@@ -86,6 +93,11 @@ case "${SOC_TYPE}" in
         echo "Supported values: Ascend910B, Ascend910_93, Ascend950"
         exit 1 ;;
 esac
+
+if [[ "$DEDUP_MODE" == server && "$USE_URMA" != 1 ]]; then
+    echo "[ERROR] --dedup-mode server requires --use_urma"
+    exit 1
+fi
 
 # urma/udma ops are A5(SIMT)-only: dispatch_udma uses __simt_vf__ +
 # simt_api/device_sync_functions.h; A2/A3 do not define ASCEND_MOONEP_UDMA.
@@ -121,6 +133,10 @@ _count_visible_devices() {
 VISIBLE="$(_count_visible_devices)"
 NPROC="${NPROC:-$VISIBLE}"
 RANK_N="${RANK_N:-$NPROC}"
+if [[ "$DEDUP_MODE" == server ]] && (( NPROC % 8 != 0 || RANK_N % 8 != 0 )); then
+    echo "[ERROR] Server dedup requires complete eight-rank servers"
+    exit 1
+fi
 FAILED=0
 PASSED=0
 
@@ -205,13 +221,23 @@ if [ "$USE_URMA" = 1 ]; then
     # dispatch_udma has no --B; dispatch_combine_udma_joint has no --mode/--B.
     # R is RANK_N for all.
     run_cmd "test_moonep_combine_udma_with_plan (kernel)" \
-        python test_npu/urma/test_moonep_combine_udma_with_plan.py --mode kernel --R "$RANK_N" --S 8192 --K 8 --H 7168 --E 384 --plan-mode cyclic
-    run_cmd "test_moonep_dispatch_udma_with_plan (kernel)" \
-        python test_npu/urma/test_moonep_dispatch_udma_with_plan.py --mode kernel --R "$RANK_N" --S 8192 --K 8 --H 7168 --E 384 --plan-mode cyclic
+        python test_npu/urma/test_moonep_combine_udma_with_plan.py --mode kernel --combine-engine udma \
+            --R "$RANK_N" --S 8192 --K 8 --H 7168 --E 384 --plan-mode cyclic --dedup-mode "$DEDUP_MODE"
+    for plan_source in golden kernel; do
+        run_cmd "test_moonep_dispatch_udma_with_plan ($plan_source plan)" \
+            python test_npu/urma/test_moonep_dispatch_udma_with_plan.py --mode kernel --plan-source "$plan_source" \
+                --R "$RANK_N" --S 8192 --K 8 --H 7168 --E 384 --plan-mode cyclic --dedup-mode "$DEDUP_MODE"
+    done
     run_cmd "test_dispatch_combine_udma_joint" \
-        python test_npu/urma/test_dispatch_combine_udma_joint.py --R "$RANK_N" --S 8192 --K 8 --H 7168 --E 384 --plan-mode cyclic
+        python test_npu/urma/test_dispatch_combine_udma_joint.py --R "$RANK_N" --S 8192 --K 8 --H 7168 --E 384 --plan-mode cyclic --dedup-mode "$DEDUP_MODE"
     run_cmd "pytest test_npu/urma/test_e2e_urma.py (NPROC=$NPROC)" \
-        torchrun --nproc-per-node="$NPROC" -m pytest -s test_npu/urma/test_e2e_urma.py
+        torchrun --nproc-per-node="$NPROC" -m pytest -s test_npu/urma/test_e2e_urma.py -k "$DEDUP_MODE"
+    if [[ "$DEDUP_MODE" == server ]]; then
+        run_cmd "pytest server dedup QP policy" \
+            python -m pytest -q test_npu/buffer_test/test_dedup_env_qp.py
+        run_cmd "pytest prepared communication buffers (server)" \
+            torchrun --nproc-per-node="$NPROC" -m pytest -s test_npu/buffer_test/test_buffer_comm_buffers.py -k server
+    fi
 else
     run_cmd "pytest test_npu/mte/test_grad_reduce.py (NPROC=$NPROC)" \
         torchrun --nproc-per-node="$NPROC" -m pytest -s test_npu/mte/test_grad_reduce.py

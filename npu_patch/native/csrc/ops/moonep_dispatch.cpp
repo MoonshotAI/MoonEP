@@ -5,6 +5,7 @@
 
 #include "ascend_moonep/kernels/types.h"
 #include "csrc/launcher.h"
+#include "shmem.h"
 
 namespace {
 
@@ -47,7 +48,19 @@ CheckedDispatchArgs CheckDispatchArgs(
     int64_t H,
     int64_t K,
     int64_t R,
-    int64_t rank) {
+    int64_t rank,
+    bool use_udma,
+    bool server_dedup) {
+
+    if (server_dedup) {
+        TORCH_CHECK(R == kMoonEPDispatchRanksPerServer ||
+                    (R >= kMoonEPServerDispatchGroupWidth && R <= kMoonEPServerDispatchMaxRanks &&
+                     R % kMoonEPServerDispatchGroupWidth == 0),
+                    "server dedup dispatch requires R=", kMoonEPDispatchRanksPerServer,
+                    " or a multiple of ", kMoonEPServerDispatchGroupWidth,
+                    " up to ", kMoonEPServerDispatchMaxRanks, "; got R=", R);
+        TORCH_CHECK(R == aclshmem_n_pes(), "server dispatch R must match the active CANN-SHMEM world");
+    }
 
     CheckNpuContiguous(hidden_sh, "hidden_sh");
     CheckNpuContiguous(dst, "dst");
@@ -118,12 +131,22 @@ CheckedDispatchArgs CheckDispatchArgs(
                 dup_groups.dim() == 2 &&
                 dup_groups.size(0) == NvS && dup_groups.size(1) == 3,
                 "dup_groups must be int32 [NvS, 3]");
+    // Detect the protocol from the counts length; server plans go only to the already-adapted UDMA operator.
+    const bool counts_server_dedup = dup_counts.dim() == 1 && dup_counts.size(0) == R + 2;
+    TORCH_CHECK(server_dedup == counts_server_dedup,
+                "dispatch dedup mode must match the plan tables: plan has ",
+                counts_server_dedup ? "server" : "rank",
+                " dedup tables");
+    const bool server_dedup_tables = counts_server_dedup;
+    TORCH_CHECK(!server_dedup_tables || use_udma, "server dedup requires UDMA dispatch");
+    const int64_t dup_capacity = server_dedup_tables ? kMoonEPDispatchRanksPerServer * NvS : NvS;
+    const int64_t count_size = server_dedup_tables ? R + 2 : 2;
     TORCH_CHECK(dup_loffs.scalar_type() == torch::kInt32 &&
-                dup_loffs.dim() == 1 && dup_loffs.size(0) == NvS,
-                "dup_loffs must be int32 [NvS]");
+                dup_loffs.dim() == 1 && dup_loffs.size(0) == dup_capacity,
+                "dup_loffs must be int32 [", dup_capacity, "] for the selected dup format");
     TORCH_CHECK(dup_counts.scalar_type() == torch::kInt32 &&
-                dup_counts.dim() == 1 && dup_counts.size(0) == 2,
-                "dup_counts must be int32 [2]");
+                dup_counts.dim() == 1 && dup_counts.size(0) == count_size,
+                "dup_counts must be int32 [2] or [R+2]");
     TORCH_CHECK(H % 8 == 0, "H must be multiple of 8");
     TORCH_CHECK(static_cast<uint64_t>(H) * 2 <= 128ull * 1024ull,
                 "H row bytes exceed MoonEP dispatch UB row capacity");
@@ -139,17 +162,26 @@ CheckedDispatchArgs CheckDispatchArgs(
     tiling.R = static_cast<uint32_t>(R);
     tiling.rank = static_cast<uint32_t>(rank);
     tiling.with_weights = with_weights ? 1u : 0u;
-    tiling.reserved = 0;
+    tiling.server_dedup = server_dedup ? 1u : 0u;
 
     return {route_weights_arg, route_weights_buf_arg, tiling};
 }
 
-uint64_t NextDispatchMagic() {
-    // Maintain magic counter, shared by the normal and profile pipelines so
-    // interleaved dispatches keep disjoint token completion magics.
+uint64_t NextDispatchMagic(uint64_t rounds = 1) {
+    // Normal and profile dispatch share a sequence. Reserve one distinct ready
+    // value for each weight round so an old inbox header can never match.
     static uint64_t magic = 2048;
-    ++magic;
-    return magic;
+    const uint64_t first = magic + 1;
+    magic += rounds;
+    return first;
+}
+
+uint64_t NextServerDispatchMagic(const MoonEPDispatchTilingData& tiling) {
+    const uint64_t routes = static_cast<uint64_t>(tiling.S) * tiling.K;
+    if (!tiling.with_weights || routes <= kMoonEPWeightAggCapacity) {
+        return NextDispatchMagic();
+    }
+    return NextDispatchMagic((routes + kMoonEPWeightAggRoundRoutes - 1) / kMoonEPWeightAggRoundRoutes);
 }
 
 }  // namespace
@@ -171,19 +203,15 @@ MoonEPDispatch(
     int64_t R,
     int64_t rank,
     bool use_udma,
-    int64_t num_sms) {
+    int64_t num_sms,
+    bool server_dedup) {
 
     auto args = CheckDispatchArgs(
         hidden_sh, route_weights, dst, dup_groups, dup_loffs, dup_counts,
-        hidden_buf, route_weights_buf, S, H, K, R, rank);
+        hidden_buf, route_weights_buf, S, H, K, R, rank, use_udma, server_dedup);
 
-    if (use_udma) {
-        LaunchMoonEPDispatchUdmaKernel(
-            hidden_sh, args.route_weights, dst,
-            dup_groups, dup_loffs, dup_counts,
-            hidden_buf, args.route_weights_buf, sync_buffer,
-            args.tiling, NextDispatchMagic());
-    } else {
+    if (!use_udma) {
+        // Peer-to-peer MTE path: rank-level dedup only, no UDMA messaging.
         TORCH_CHECK(num_sms > 0 &&
                         static_cast<uint64_t>(num_sms) <= std::numeric_limits<uint32_t>::max(),
                     "num_sms must be a positive uint32 launch width");
@@ -193,6 +221,22 @@ MoonEPDispatch(
             dup_groups, dup_loffs, dup_counts,
             hidden_buf, args.route_weights_buf,
             args.tiling);
+    } else if (server_dedup) {
+        // Server-level dedup: the optimized kernel that forwards secondaries
+        // inside an eight-rank board.
+        LaunchMoonEPDispatchUdmaServerDedupKernel(
+            hidden_sh, args.route_weights, dst,
+            dup_groups, dup_loffs, dup_counts,
+            hidden_buf, args.route_weights_buf, sync_buffer,
+            args.tiling, NextServerDispatchMagic(args.tiling));
+    } else {
+        // Rank-level dedup: the legacy kernel, frozen before the server dedup
+        // optimization so that rank-level results stay on the old baseline.
+        LaunchMoonEPDispatchUdmaLegacyKernel(
+            hidden_sh, args.route_weights, dst,
+            dup_groups, dup_loffs, dup_counts,
+            hidden_buf, args.route_weights_buf, sync_buffer,
+            args.tiling, NextDispatchMagic());
     }
 }
 
@@ -213,11 +257,12 @@ MoonEPDispatchProfile(
     int64_t K,
     int64_t R,
     int64_t rank,
-    bool use_udma) {
+    bool use_udma,
+    bool server_dedup) {
 
     auto args = CheckDispatchArgs(
         hidden_sh, route_weights, dst, dup_groups, dup_loffs, dup_counts,
-        hidden_buf, route_weights_buf, S, H, K, R, rank);
+        hidden_buf, route_weights_buf, S, H, K, R, rank, use_udma, server_dedup);
     CheckNpuContiguous(profile_cycles, "profile_cycles");
     CheckSameDevice(profile_cycles, hidden_sh, "profile_cycles");
 
@@ -229,11 +274,19 @@ MoonEPDispatchProfile(
                     "profile_cycles must be int64 [32, ",
                     kMoonEPDispatchUdmaProfileFields, "]");
 
-        LaunchMoonEPDispatchUdmaProfileKernel(
-            hidden_sh, args.route_weights, dst,
-            dup_groups, dup_loffs, dup_counts,
-            hidden_buf, args.route_weights_buf, sync_buffer, profile_cycles,
-            args.tiling, NextDispatchMagic());
+        if (server_dedup) {
+            LaunchMoonEPDispatchUdmaServerDedupProfileKernel(
+                hidden_sh, args.route_weights, dst,
+                dup_groups, dup_loffs, dup_counts,
+                hidden_buf, args.route_weights_buf, sync_buffer, profile_cycles,
+                args.tiling, NextServerDispatchMagic(args.tiling));
+        } else {
+            LaunchMoonEPDispatchUdmaLegacyProfileKernel(
+                hidden_sh, args.route_weights, dst,
+                dup_groups, dup_loffs, dup_counts,
+                hidden_buf, args.route_weights_buf, sync_buffer, profile_cycles,
+                args.tiling, NextDispatchMagic());
+        }
     }
 }
 

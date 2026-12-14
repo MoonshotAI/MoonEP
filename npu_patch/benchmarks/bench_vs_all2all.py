@@ -130,10 +130,12 @@ import torch_npu
 import torch.distributed as dist
 
 from _bench_common import (
+    add_dedup_mode_arg,
     add_engine_args,
     apply_engine,
     setup,
     time_kernel,
+    validate_dedup_mode,
 )
 from _bench_common import generate_topk_routing  # re-export
 
@@ -221,7 +223,7 @@ class MoonEPRunner:
     NAME = 'moonep'
 
     def __init__(self, group, R, S, K, E, H, num_sms, local_rank,
-                 use_udma=False, hp=3072):
+                 use_udma=False, hp=3072, dedup_mode="rank"):
         self.group = group
         self.num_sms = num_sms
         self.rank = dist.get_rank(group)
@@ -230,7 +232,8 @@ class MoonEPRunner:
         self.use_udma = use_udma
         self.hp = hp
         self.buffer = Buffer(S, H, K, E, R, num_sms=num_sms, group=group,
-                             use_udma=use_udma, explicitly_destroy=True)
+                             use_udma=use_udma, dedup_mode=dedup_mode,
+                             explicitly_destroy=True)
         self.ctx = self.buffer._require_ctx()
         # Pre-allocate the plan + outputs once (test_planning.py pattern): the
         # timed ops reuse these instead of allocating per call.
@@ -605,6 +608,7 @@ RUNNERS = {
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     add_engine_args(ap)
+    add_dedup_mode_arg(ap)
     ap.add_argument('--libs', nargs='+', default=['moonep', 'all2all'],
                     choices=list(RUNNERS),
                     help='Libraries to benchmark (default: both). "all2all" '
@@ -650,6 +654,7 @@ def main():
     rank, world_size, local_rank = setup()
     local_rank = local_device_index(local_rank)
     use_udma = apply_engine(args.engine)
+    validate_dedup_mode(args.dedup_mode, use_udma, world_size)
     R = world_size
     group = dist.group.WORLD
     dev = f"npu:{local_rank}"
@@ -672,7 +677,7 @@ def main():
     if 'moonep' in args.libs:
         runners['moonep'] = MoonEPRunner(group, R, S, K, E, H, args.num_sms,
                                          local_rank, use_udma=use_udma,
-                                         hp=args.hp)
+                                         hp=args.hp, dedup_mode=args.dedup_mode)
     if 'all2all' in args.libs:
         runners['all2all'] = All2AllRunner(group, R, S, K, E, H,
                                            args.num_sms, local_rank)

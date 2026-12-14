@@ -24,6 +24,8 @@ import os
 
 import torch
 
+from .planning import RANKS_PER_SERVER
+
 from ._C import (
     acl_shmem_putmem,
     acl_shmem_getmem,
@@ -83,7 +85,9 @@ BARRIER_SLOTS = 3
 OP_WS_BYTES_DEFAULT = 16 * 1024 * 1024
 
 
-def planning_symmetric_workspace_nbytes(E: int, NvS: int, R: int) -> int:
+def planning_symmetric_workspace_nbytes(
+    E: int, NvS: int, R: int, *, server_dedup: bool = False,
+) -> int:
     """Bytes of Planning's per-rank symmetric communication workspace.
 
     The regions hold local TPE, source-side duplicate payload metadata and the
@@ -101,7 +105,39 @@ def planning_symmetric_workspace_nbytes(E: int, NvS: int, R: int) -> int:
     dup_payload_done_off = dup_rank_counts_off + 2 * R * align_elems
     dup_groups_off = dup_payload_done_off + align_up(R)
     dup_loffs_off = dup_groups_off + align_up(NvS * 3)
-    return (dup_loffs_off + align_up(NvS)) * 4
+    dup_capacity = RANKS_PER_SERVER * NvS if server_dedup else NvS
+    required_ints = dup_loffs_off + align_up(dup_capacity)
+    assert required_ints <= 2**31 - 1, "planning symmetric workspace exceeds int32 device offsets"
+    return required_ints * 4
+
+
+# Weight aggregation gives each source an exclusive inbox and each worker AIV an exclusive local staging.
+WEIGHT_AGG_REGION_BYTES = 256 * 1024
+WEIGHT_AGG_STAGING_AIVS = 16
+WEIGHT_AGG_STAGING_BYTES = 256 * 1024
+WEIGHT_AGG_DEBUG_BYTES = 1024
+
+
+def weight_agg_capacity_entries() -> int:
+    # Keep in sync with the kernel region header, segment header, and per-record byte size.
+    return (WEIGHT_AGG_REGION_BYTES - 64) // 8
+
+
+def validate_server_dispatch_ranks(R: int) -> None:
+    # Keep the Python entry points consistent with the native/kernel launch check.
+    # This is dispatch-specific; planning and combine have separate limits.
+    if R != RANKS_PER_SERVER and not (16 <= R <= 512 and R % 16 == 0):
+        raise ValueError(
+            f"server dedup dispatch requires R=8 or a multiple of 16 up to 512; got R={R}")
+
+
+def dispatch_sync_buffer_nbytes(R: int, *, server_dedup: bool = False) -> int:
+    # Region order matches the address computation in the Dispatch UDMA kernel.
+    token_control = R * 16 * 6 * 512 + 16 * 4 * 512
+    if not server_dedup:
+        return token_control
+    return (token_control + R * WEIGHT_AGG_REGION_BYTES
+            + WEIGHT_AGG_STAGING_AIVS * WEIGHT_AGG_STAGING_BYTES + WEIGHT_AGG_DEBUG_BYTES)
 
 
 def compute_shmem_mem_size(

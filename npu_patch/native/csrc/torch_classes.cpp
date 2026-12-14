@@ -46,6 +46,7 @@ void CheckShmem(const c10::intrusive_ptr<ShmemInstance>& shmem) {
     TORCH_CHECK(shmem->Initialized(), "ShmemInstance is not initialized");
 }
 
+
 std::size_t MoonEPUdmaCombineWorkspaceBytes(
     int64_t S,
     int64_t H,
@@ -228,14 +229,45 @@ class Planning : public torch::jit::CustomClassHolder {
 public:
     Planning() = default;
 
+    torch::Tensor compute_fused(
+        torch::Tensor topk_idx, torch::Tensor dst, torch::Tensor cu_seqlens,
+        torch::Tensor experts_to_copy, torch::Tensor dup_groups, torch::Tensor dup_loffs,
+        torch::Tensor dup_counts, torch::Tensor local_workspace,
+        int64_t symmetric_workspace_addr, int64_t symmetric_workspace_bytes,
+        int64_t num_tokens, int64_t num_topk, int64_t num_experts,
+        int64_t num_max_tokens_per_rank, int64_t num_prefetch_slots,
+        int64_t core_num, int64_t rank, int64_t world_size, bool use_udma,
+        bool server_dedup, torch::Tensor combine_workspace, int64_t hidden_size) {
+        TORCH_CHECK(rank == aclshmem_my_pe() && world_size == aclshmem_n_pes(),
+                    "planning topology must match the active SHMEM runtime");
+        return ascend_moonep::ops::Planning(topk_idx, dst, cu_seqlens, experts_to_copy,
+            dup_groups, dup_loffs, dup_counts, local_workspace,
+            symmetric_workspace_addr, symmetric_workspace_bytes,
+            num_tokens, num_topk, num_experts, num_max_tokens_per_rank,
+            num_prefetch_slots, core_num, rank, world_size, server_dedup, use_udma,
+            combine_workspace, hidden_size);
+    }
+
+    torch::Tensor prepare_combine_plan(
+        torch::Tensor workspace, torch::Tensor dst, torch::Tensor groups,
+        torch::Tensor dups, torch::Tensor counts,
+        int64_t S, int64_t H, int64_t K, int64_t R, int64_t rank) {
+        TORCH_CHECK(rank == aclshmem_my_pe() && R == aclshmem_n_pes(),
+                    "planning topology must match the active SHMEM runtime");
+        return ascend_moonep::ops::PlanningPrepareCombinePlan(
+            workspace, dst, groups, dups, counts, S, H, K, R, rank);
+    }
+
     int64_t symmetric_workspace_bytes(
         int64_t num_experts,
         int64_t num_max_tokens_per_rank,
-        int64_t world_size) const {
+        int64_t world_size,
+        bool server_dedup) const {
         return ascend_moonep::ops::PlanningSymmetricWorkspaceBytes(
             num_experts,
             num_max_tokens_per_rank,
-            world_size);
+            world_size,
+            server_dedup);
     }
 
     int64_t local_workspace_elements(
@@ -243,13 +275,15 @@ public:
         int64_t num_topk,
         int64_t num_experts,
         int64_t world_size,
-        int64_t core_num) const {
+        int64_t core_num,
+        bool server_dedup) const {
         return ascend_moonep::ops::PlanningLocalWorkspaceElements(
             num_tokens,
             num_topk,
             num_experts,
             world_size,
-            core_num);
+            core_num,
+            server_dedup);
     }
 
     void compute(
@@ -271,7 +305,8 @@ public:
         int64_t core_num,
         int64_t rank,
         int64_t world_size,
-        bool use_udma) {
+        bool use_udma,
+        bool server_dedup) {
         TORCH_CHECK(
             rank == aclshmem_my_pe(),
             "rank does not match the active CANN-SHMEM PE");
@@ -294,6 +329,7 @@ public:
             core_num,
             rank,
             world_size,
+            server_dedup,
             use_udma);
     }
 };
@@ -318,7 +354,8 @@ public:
         int64_t world_size,
         int64_t rank,
         bool use_udma,
-        int64_t num_sms = 32) {
+        int64_t num_sms,
+        bool server_dedup) {
         TORCH_CHECK(
             rank == aclshmem_my_pe(),
             "rank does not match the active CANN-SHMEM PE");
@@ -338,7 +375,8 @@ public:
             world_size,
             rank,
             use_udma,
-            num_sms);
+            num_sms,
+            server_dedup);
     }
 
     void compute_profile(
@@ -357,7 +395,8 @@ public:
         int64_t num_topk,
         int64_t world_size,
         int64_t rank,
-        bool use_udma) {
+        bool use_udma,
+        bool server_dedup) {
         TORCH_CHECK(
             rank == aclshmem_my_pe(),
             "rank does not match the active CANN-SHMEM PE");
@@ -377,7 +416,8 @@ public:
             num_topk,
             world_size,
             rank,
-            use_udma);
+            use_udma,
+            server_dedup);
     }
 };
 
@@ -423,8 +463,6 @@ public:
     }
 };
 
-// Buffer-facing UDMA combine. Inputs are symmetric; gather scratch is an
-// ordinary rank-local NPU tensor cached by this class instance.
 class CombineUrma : public torch::jit::CustomClassHolder {
 public:
     CombineUrma() = default;
@@ -481,7 +519,7 @@ public:
                     .dtype(torch::kUInt8));
         }
 
-        ascend_moonep::ops::MoonEPUdmaCombine(
+        ascend_moonep::ops::MoonEPUdmaCombineLegacy(
             hidden_nvsh,
             route_weights_nvs,
             sync_buffer,
@@ -497,6 +535,18 @@ public:
             R,
             rank,
             local_workspace_);
+    }
+
+    void compute_prepared(
+        torch::Tensor hidden, c10::optional<torch::Tensor> weights,
+        torch::Tensor sync, torch::Tensor workspace,
+        torch::Tensor dst, torch::Tensor groups, torch::Tensor dups, torch::Tensor counts,
+        torch::Tensor out, c10::optional<torch::Tensor> outw, torch::Tensor plan,
+        int64_t S, int64_t H, int64_t K, int64_t R, int64_t rank) {
+        TORCH_CHECK(rank == aclshmem_my_pe() && R == aclshmem_n_pes(),
+                    "plan topology must match the active SHMEM runtime");
+        ascend_moonep::ops::MoonEPUdmaCombine(hidden, weights, sync, dst, groups,
+            dups, counts, out, outw, S, H, K, R, rank, workspace, plan);
     }
 
 private:
@@ -542,11 +592,26 @@ static auto planning_registry =
         .def(torch::jit::init<>())
         .def(
             "symmetric_workspace_bytes",
-            &ascend_moonep::torch_classes::Planning::symmetric_workspace_bytes)
+            &ascend_moonep::torch_classes::Planning::symmetric_workspace_bytes,
+            "", {torch::arg("num_experts"), torch::arg("num_max_tokens_per_rank"),
+                 torch::arg("world_size"), torch::arg("server_dedup") = false})
         .def(
             "local_workspace_elements",
-            &ascend_moonep::torch_classes::Planning::local_workspace_elements)
-        .def("compute", &ascend_moonep::torch_classes::Planning::compute);
+            &ascend_moonep::torch_classes::Planning::local_workspace_elements,
+            "", {torch::arg("num_tokens"), torch::arg("num_topk"), torch::arg("num_experts"),
+                 torch::arg("world_size"), torch::arg("core_num"),
+                 torch::arg("server_dedup") = false})
+        .def("prepare_combine_plan", &ascend_moonep::torch_classes::Planning::prepare_combine_plan)
+        .def("compute_fused", &ascend_moonep::torch_classes::Planning::compute_fused)
+        .def("compute", &ascend_moonep::torch_classes::Planning::compute,
+             "", {torch::arg("topk_idx"), torch::arg("dst"), torch::arg("cu_seqlens"),
+                  torch::arg("experts_to_copy"), torch::arg("dup_groups"), torch::arg("dup_loffs"),
+                  torch::arg("dup_counts"), torch::arg("local_workspace"),
+                  torch::arg("symmetric_workspace_addr"), torch::arg("symmetric_workspace_bytes"),
+                  torch::arg("num_tokens"), torch::arg("num_topk"), torch::arg("num_experts"),
+                  torch::arg("num_max_tokens_per_rank"), torch::arg("num_prefetch_slots"),
+                  torch::arg("core_num"), torch::arg("rank"), torch::arg("world_size"),
+                  torch::arg("use_udma"), torch::arg("server_dedup") = false});
 
 static auto dispatch_registry =
     torch::jit::class_<ascend_moonep::torch_classes::Dispatch>("AscendMoonEP", "Dispatch")
@@ -558,8 +623,14 @@ static auto dispatch_registry =
                   torch::arg("route_weights_buf"), torch::arg("sync_buffer"),
                   torch::arg("num_tokens"), torch::arg("hidden_size"), torch::arg("num_topk"),
                   torch::arg("world_size"), torch::arg("rank"), torch::arg("use_udma"),
-                  torch::arg("num_sms") = 32})
-        .def("compute_profile", &ascend_moonep::torch_classes::Dispatch::compute_profile);
+                  torch::arg("num_sms") = 32, torch::arg("server_dedup") = false})
+        .def("compute_profile", &ascend_moonep::torch_classes::Dispatch::compute_profile,
+             "", {torch::arg("hidden_sh"), torch::arg("route_weights"), torch::arg("dst"),
+                  torch::arg("dup_groups"), torch::arg("dup_loffs"), torch::arg("dup_counts"),
+                  torch::arg("hidden_buf"), torch::arg("route_weights_buf"), torch::arg("sync_buffer"),
+                  torch::arg("profile_cycles"), torch::arg("num_tokens"), torch::arg("hidden_size"),
+                  torch::arg("num_topk"), torch::arg("world_size"), torch::arg("rank"),
+                  torch::arg("use_udma"), torch::arg("server_dedup") = false});
 
 static auto combine_registry =
     torch::jit::class_<ascend_moonep::torch_classes::Combine>("AscendMoonEP", "Combine")
@@ -575,5 +646,6 @@ static auto combine_registry =
 static auto combine_urma_registry =
     torch::jit::class_<ascend_moonep::torch_classes::CombineUrma>("AscendMoonEP", "CombineUrma")
         .def(torch::jit::init<>())
+        .def("compute_prepared", &ascend_moonep::torch_classes::CombineUrma::compute_prepared)
         .def("compute", &ascend_moonep::torch_classes::CombineUrma::compute)
         .def("destroy", &ascend_moonep::torch_classes::CombineUrma::destroy);

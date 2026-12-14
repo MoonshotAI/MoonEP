@@ -65,10 +65,12 @@ import torch_npu
 import torch.distributed as dist
 
 from _bench_common import (
+    add_dedup_mode_arg,
     add_engine_args,
     apply_engine,
     setup,
     time_kernel,
+    validate_dedup_mode,
 )
 from _bench_common import generate_topk_routing  # re-export
 from _verify_reference import (
@@ -213,7 +215,7 @@ class MoonEPRunner:
 
     def __init__(self, group, R, S, K, E, H, num_sms, local_rank, hp=2048,
                  use_udma=False, pf_overlap=False, verify=False,
-                 verify_stages=None, verify_trace=False):
+                 verify_stages=None, verify_trace=False, dedup_mode="rank"):
         if pf_overlap and not _PREFETCH_HAS_RANK_BARRIERS:
             raise RuntimeError(
                 '--pf-overlap requires launch_prefetch rank_barriers support')
@@ -240,7 +242,8 @@ class MoonEPRunner:
         self.pf_overlap = pf_overlap
         self.pf_stream = torch.npu.Stream() if pf_overlap else None
         self.buffer = Buffer(S, H, K, E, R, num_sms=num_sms, group=group,
-                             use_udma=use_udma, explicitly_destroy=True)
+                             use_udma=use_udma, dedup_mode=dedup_mode,
+                             explicitly_destroy=True)
         self.ctx = self.buffer._require_ctx()
         # Pre-allocate the plan + outputs once (test_planning.py pattern): the
         # timed ops reuse these instead of allocating per call.
@@ -513,7 +516,7 @@ class MoonEPRunner:
         ])
         try:
             exp = plan_expectation(topk_all, tpe_from_topk, rank=self.rank,
-                                   NvS=NvS)
+                                   NvS=NvS, dedup_mode=self.buffer.dedup_mode)
         except Exception as exc:  # local reference model; deterministic per rank
             return _report_ok(f'plan            (model error: {exc!r})', False,
                               self.rank, self.group, dev)
@@ -543,7 +546,7 @@ class MoonEPRunner:
 
         dedup_pairs_plan, dedup_counts_plan, dedup_errors = plan_dedup_pairs(
             self.plan.dup_groups.cpu(), self.plan.dup_loffs.cpu(),
-            self.plan.dup_counts.cpu(), NvS)
+            self.plan.dup_counts.cpu(), NvS, R=R, dedup_mode=self.buffer.dedup_mode)
 
         checks = {
             'routing': torch.equal(tpe_all.to(torch.int64), tpe_from_topk),
@@ -554,7 +557,7 @@ class MoonEPRunner:
             'prefetch': torch.equal(etc_all,
                                    exp.experts_to_copy.expand_as(etc_all)),
             'slots': slots_ok,
-            'dedup': (not dedup_errors and dedup_counts_plan == exp.dedup_counts
+            'dedup': (not dedup_errors and torch.equal(dedup_counts_plan, exp.dedup_counts)
                       and torch.equal(dedup_pairs_plan, exp.dedup_pairs)),
         }
         ok = all(checks.values())
@@ -783,6 +786,7 @@ class MoonEPRunner:
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     add_engine_args(ap)
+    add_dedup_mode_arg(ap)
     ap.add_argument('--libs', nargs='+', default=['moonep'], choices=['moonep'],
                     help='Libraries to benchmark (Ascend: only moonep).')
     ap.add_argument('--out', default='bench_vs_results.csv',
@@ -832,6 +836,7 @@ def main():
     rank, world_size, local_rank = setup()
     local_rank = local_device_index(local_rank)
     use_udma = apply_engine(args.engine)
+    validate_dedup_mode(args.dedup_mode, use_udma, world_size)
     R = world_size
     group = dist.group.WORLD
     dev = f"npu:{local_rank}"
@@ -855,7 +860,7 @@ def main():
                           hp=args.hp, use_udma=use_udma,
                           pf_overlap=args.pf_overlap, verify=args.verify,
                           verify_stages=args.verify_stages.split(','),
-                          verify_trace=args.verify_trace)
+                          verify_trace=args.verify_trace, dedup_mode=args.dedup_mode)
     if not ShmemRuntime.is_initialized():
         if args.ip_port is not None or multi_node:
             # Multi-node: ip_port/DEFAULT bootstrap; when ip_port is omitted it

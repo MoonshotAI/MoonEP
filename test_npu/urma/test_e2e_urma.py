@@ -6,6 +6,19 @@ URMA (UDMA) operator chain: sync/async dispatch, separate prefetch, combine, pub
 plan-reuse dispatch, zero-copy aliasing, and sync/async reduce_grad, all executed
 by URMA kernels and checked against the affine fp32 reference.
 
+Both dedup domains are covered through the ``dedup_mode`` parameter:
+
+  * ``rank`` (default): one destination rank per dedup domain, legacy rank-level
+    kernels, and **no** combine execution plan (``plan.combine_execution_plan`` is
+    ``None``);
+  * ``server``: eight consecutive ranks per domain, server-level kernels, and a
+    planning-produced combine execution plan (the fused path). The case skips
+    itself unless R is a multiple of 8, K >= 2, and the device is A5 (UDMA).
+
+The identical ``K * hidden`` identity check after combine runs in both domains, so
+a wrong canonical/duplicate decision or a missing forwarded route fails here even
+without an expert-GEMM stage.
+
 URMA-specific adaptations (vs ``test_npu/mte/test_e2e.py``):
   - Buffer is pinned to ``use_udma=True`` and the URMA env is set explicitly
     (``ASCEND_MOONEP_{DISPATCH,COMBINE,PREFETCH,GRAD_REDUCE}_USE_UDMA=1``),
@@ -70,6 +83,36 @@ from moonep.buffer import (
 
 # URMA QP configuration (mirrors qp_count=2 in the dispatch/combine URMA tests).
 URMA_QP_COUNT = 2
+# An Ascend server is 8 consecutive ranks; mirrors npu_patch.planning.
+RANKS_PER_SERVER = 8
+# Dedup domains exercised by the parametrized test.
+DEDUP_MODES = ("rank", "server")
+
+
+def server_dedup_skip_reason(R: int, K: int):
+    """Return why the server-level dedup domain cannot run here, or ``None``.
+
+    Server mode groups eight consecutive ranks into one dedup domain, so an
+    incomplete board cannot be treated as one domain; K >= 2 is required to
+    exercise the intra-server forwarding path; and the kernels need the UDMA
+    (Ascend950) backend. Device/runtime errors are reported as a skip reason
+    instead of failing the rank domain's run.
+    """
+    if R % RANKS_PER_SERVER != 0:
+        return (f"server dedup needs R divisible by {RANKS_PER_SERVER}, "
+                f"got R={R}")
+    if K < 2:
+        return f"server dedup needs K >= 2 to exercise forwarding, got K={K}"
+    try:
+        from npu_patch.api import _is_ascend950
+
+        device = int(torch.npu.current_device())
+        props = torch.npu.get_device_properties(device)
+        if not _is_ascend950(device, props):
+            return "server dedup needs the UDMA (Ascend950) backend"
+    except Exception as exc:  # probe failure must skip, not fail the rank run
+        return f"server dedup capability probe failed: {exc!r}"
+    return None
 
 
 def enable_urma_env():
@@ -314,16 +357,19 @@ def assert_raises_assertion(expected_substr, fn):
         raise AssertionError(f"expected AssertionError containing {expected_substr!r}")
 
 
+@pytest.mark.parametrize("dedup_mode", DEDUP_MODES, ids=list(DEDUP_MODES))
 @pytest.mark.parametrize("S,H,K,E,Hp,ep_size", [
     pytest.param(4096, 256, 16, 64, 512, None, id="default"),
     pytest.param(4096, 7168, 6, 48, 3072, 8, id="dsv4"),
 ])
-def test_e2e_urma(S, H, K, E, Hp, ep_size):
+def test_e2e_urma(S, H, K, E, Hp, ep_size, dedup_mode):
     """Full URMA operator-chain e2e: dispatch / prefetch / combine / reduce_grad."""
     enable_urma_env()
     rank, R = setup()
     if ep_size is not None and R != ep_size:
         pytest.skip(f"this shape requires {ep_size} EP ranks, got {R}")
+    if ep_size is None:
+        E = max(E, 8 * R)
     # The Ascend planning kernel requires num_prefetch_slots == E / R.
     B = E // R
     epn = E // R
@@ -332,10 +378,16 @@ def test_e2e_urma(S, H, K, E, Hp, ep_size):
     device = local_device_index()
     dev = f"npu:{device}"
 
+    if dedup_mode == "server":
+        reason = server_dedup_skip_reason(R, K)
+        if reason is not None:
+            pytest.skip(reason)
+
     buffer = None
     try:
         # buffer-backed only: Buffer is constructed first (registers the VMM descriptor), then init_shmem.
-        buffer = Buffer(S, H, K, E, R, B=B, num_sms=num_sms, use_udma=True)
+        buffer = Buffer(S, H, K, E, R, B=B, num_sms=num_sms, use_udma=True,
+                        dedup_mode=dedup_mode)
         # URMA-specific check: dispatch/combine/prefetch/grad_reduce all have URMA enabled.
         assert_urma_active(buffer._require_ctx())
 
@@ -377,6 +429,17 @@ def test_e2e_urma(S, H, K, E, Hp, ep_size):
         cu_sync_cpu = cu_sync.clone()
         assert isinstance(plan_sync, MoonEPCommPlan)
         plan_snapshot = plan_sync.clone()
+        # The combine execution plan exists only for the server domain: rank-level
+        # dedup keeps the frozen legacy combine kernel, which reads dst/dup_* and
+        # rejects a prepared plan (npu_patch.planning.prepare_combine_plan).
+        if dedup_mode == "server":
+            assert plan_snapshot.combine_execution_plan is not None
+            assert plan_snapshot.combine_execution_plan is not plan_sync.combine_execution_plan
+            assert plan_snapshot.combine_execution_plan.storage.data_ptr() != \
+                plan_sync.combine_execution_plan.storage.data_ptr()
+        else:
+            assert plan_snapshot.combine_execution_plan is None, (
+                "rank-level dedup must not produce a combine execution plan")
         buffer.prefetch_weight(plan=plan_snapshot, **sync_prefetch_args)
         torch.npu.synchronize()
         assert_prefetched(sync_prefetch_meta, plan_snapshot.experts_to_copy[rank])
@@ -472,11 +535,28 @@ def test_e2e_urma(S, H, K, E, Hp, ep_size):
         h_for_combine, w_for_combine, _, _ = buffer.dispatch(
             hidden, weights, topk, tpe,
         )
+        # The clone owns its combine tables; fresh planning on other plans does
+        # not invalidate this routing snapshot or require collective preparation.
         out_sync, _, _ = buffer.combine(
             plan=plan_snapshot, hidden_nvsh=h_for_combine, inter_rank_sync=True,
         )
         out_sync_snap = out_sync.clone()
         torch.npu.synchronize()
+
+        # Dedup-domain-independent identity: there is no expert math between
+        # dispatch and combine, so every token's K routes carry the same hidden
+        # row and combine must return K * hidden. A wrong canonical/duplicate
+        # decision, a dropped forwarded route or a broken server group all fail
+        # this check in both domains.
+        golden_h = (hidden.float() * float(K)).to(torch.bfloat16)
+        if not torch.allclose(
+            out_sync_snap.float(), golden_h.float(),
+            rtol=torch.finfo(torch.bfloat16).eps, atol=0,
+        ):
+            diff = (out_sync_snap.float() - golden_h.float()).abs().max().item()
+            raise AssertionError(
+                f"combine identity mismatch (dedup={dedup_mode}): "
+                f"expected K*{K} hidden, max_abs={diff:.4g}")
 
         h_for_combine, w_for_combine, _, _ = buffer.dispatch(
             hidden, weights, topk, tpe,
@@ -566,8 +646,9 @@ def test_e2e_urma(S, H, K, E, Hp, ep_size):
 
         if rank == 0:
             print(
-                "[test_e2e_urma] PASS: URMA dispatch/combine/prefetch/reduce_grad "
-                "sync/async, separate prefetch, and plan reuse match."
+                f"[test_e2e_urma] PASS (dedup={dedup_mode}): URMA "
+                "dispatch/combine/prefetch/reduce_grad sync/async, separate "
+                "prefetch, plan reuse and the K*hidden identity match."
             )
     finally:
         # release_owned does the unified teardown: finalize first (tears down the symmetric
@@ -577,13 +658,14 @@ def test_e2e_urma(S, H, K, E, Hp, ep_size):
 
 
 def setup():
+    device = local_device_index()
+    torch.npu.set_device(device)
     # Skip if the process group was already initialized by an earlier pytest file in this process (several files in one torchrun).
     if not dist.is_initialized():
         dist.init_process_group(backend="hccl")
     rank = dist.get_rank()
-    torch.npu.set_device(local_device_index())
     return rank, dist.get_world_size()
 
 
 if __name__ == "__main__":
-    test_e2e_urma(4096, 256, 16, 64, 512, None)
+    test_e2e_urma(4096, 256, 16, 64, 512, None, dedup_mode="rank")

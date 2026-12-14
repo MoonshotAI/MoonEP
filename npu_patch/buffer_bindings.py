@@ -120,6 +120,7 @@ def comm_context(ctx, buffers):
     if not isinstance(buffers, CommBuffers):
         raise TypeError("buffers must be CommBuffers")
     local = dict(ctx)
+    local['_comm_owner_ctx'] = ctx
     local['hidden_buf'] = local['hidden_buf_local'] = buffers.hidden
     local['weights_buf'] = local['weights_buf_local'] = buffers.route
     return local

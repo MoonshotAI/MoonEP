@@ -44,6 +44,8 @@ def planning_workspace_sizes(
     num_max_tokens_per_rank: int,
     world_size: int,
     core_num: int,
+    *,
+    server_dedup: bool = False,
 ) -> tuple[int, int]:
     global _PLANNING
     if _PLANNING is None:
@@ -55,6 +57,7 @@ def planning_workspace_sizes(
             num_experts,
             world_size,
             core_num,
+            server_dedup,
         )
     )
     symmetric_bytes = int(
@@ -62,6 +65,7 @@ def planning_workspace_sizes(
             num_experts,
             num_max_tokens_per_rank,
             world_size,
+            server_dedup,
         )
     )
     return local_elements, symmetric_bytes
@@ -86,11 +90,21 @@ def launch_planning_op(
     core_num: int,
     rank: int,
     world_size: int,
-) -> None:
+    server_dedup: bool = False,
+    combine_workspace: torch.Tensor | None = None,
+    hidden_size: int = 0,
+) -> torch.Tensor | None:
+    """Launch planning.
+
+    ``server_dedup`` selects the kernel family: ``True`` runs the server-level
+    dedup planner (which can also emit the fused combine execution plan when
+    ``combine_workspace`` is given), ``False`` runs the legacy rank-level
+    planner and never produces a combine plan.
+    """
     global _PLANNING
     if _PLANNING is None:
         _PLANNING = torch.classes.AscendMoonEP.Planning()
-    _PLANNING.compute(
+    args = (
         topk_idx,
         dst,
         cu_seqlens,
@@ -110,7 +124,12 @@ def launch_planning_op(
         rank,
         world_size,
         _env_use_udma('planning'),
+        bool(server_dedup),
     )
+    if combine_workspace is not None:
+        return _PLANNING.compute_fused(*args, combine_workspace, hidden_size)
+    _PLANNING.compute(*args)
+    return None
 
 
 def launch_dispatch_op(
@@ -129,6 +148,7 @@ def launch_dispatch_op(
     world_size: int,
     rank: int,
     num_sms: int = 32,
+    server_dedup: bool = False,
 ) -> None:
     """Launch dispatch; num_sms controls only the MTE AIV launch width."""
     global _DISPATCH
@@ -152,9 +172,7 @@ def launch_dispatch_op(
         rank,
         use_udma,
     )
-    if not use_udma:
-        args += (num_sms,)
-    _DISPATCH.compute(*args)
+    _DISPATCH.compute(*args, num_sms, bool(server_dedup))
 
 
 def launch_dispatch_profile_op(
@@ -173,6 +191,7 @@ def launch_dispatch_profile_op(
     num_topk: int,
     world_size: int,
     rank: int,
+    server_dedup: bool = False,
 ) -> None:
     global _DISPATCH
     if _DISPATCH is None:
@@ -194,6 +213,7 @@ def launch_dispatch_profile_op(
         world_size,
         rank,
         _env_use_udma('dispatch'),
+        bool(server_dedup),
     )
 
 
@@ -327,7 +347,6 @@ def launch_combine(
 def launch_inter_rank_sync(ctx: dict) -> None:
     """Ascend replacement for the CuTe DSL rank sync kernel: a host-side
     cross-rank signal barrier on the current stream."""
-    from ._common import cross_rank_barrier
 
     cross_rank_barrier(ctx, torch_npu.npu.current_stream().npu_stream)
     return None

@@ -43,7 +43,9 @@ import torch.distributed as dist
 
 from _bench_common import (
     add_engine_args,
+    add_dedup_mode_arg,
     apply_engine,
+    validate_dedup_mode,
     generate_topk_routing,
     setup,
 )
@@ -146,7 +148,7 @@ class DispatchRunner:
     """Own the Buffer, plan, and fixed dispatch inputs for one benchmark."""
 
     def __init__(self, group, R, S, K, E, H, num_sms, local_rank, with_weights,
-                 rank=None, use_udma=False):
+                 rank=None, use_udma=False, dedup_mode="rank"):
         self.group = group
         self.rank = rank if rank is not None else dist.get_rank(group=group)
         self.R = R
@@ -164,6 +166,7 @@ class DispatchRunner:
             num_sms=num_sms,
             group=group,
             use_udma=use_udma,
+            dedup_mode=dedup_mode,
             explicitly_destroy=True,
             rank=rank,
         )
@@ -311,6 +314,7 @@ def setup_no_dist():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     add_engine_args(parser)
+    add_dedup_mode_arg(parser)
     parser.add_argument(
         "--out",
         default="bench_dispatch_maxvio_results.csv",
@@ -362,6 +366,7 @@ def main():
     local_rank = local_device_index(local_rank)
     use_udma = apply_engine(args.engine)
     R = world_size
+    validate_dedup_mode(args.dedup_mode, use_udma, R)
     S, K, E, H = args.tokens, args.topk, args.experts, args.hidden
     dev = f"npu:{local_rank}"
     assert R >= 2, f"dispatch benchmark requires at least 2 ranks, got {R}"
@@ -386,6 +391,7 @@ def main():
         with_weights=not args.no_weights,
         rank=rank if args.no_dist else None,
         use_udma=use_udma,
+        dedup_mode=args.dedup_mode,
     )
     if not ShmemRuntime.is_initialized():
         if args.no_dist:

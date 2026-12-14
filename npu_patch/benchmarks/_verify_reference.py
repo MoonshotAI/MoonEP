@@ -7,6 +7,11 @@ per-route ``dst`` -> duplicate encoding), but is vectorized: the Python-loop
 reference needs ~1 minute per MaxVio point at benchmark scale
 (R=8, S=8192, K=16, E=1024), while these models run in ~1 s.
 
+The dedup domain is a parameter (``dedup_mode``): ``rank`` dedups per
+destination rank (the Buffer default) and ``server`` dedups per 8-rank server,
+where groups are owned by the primary's rank and the duplicate table stores
+full ``dest * NvS + loff`` addresses so members may live on sibling ranks.
+
 ``plan_expectation`` returns the full expected plan for every rank;
 ``dispatch_expectation`` maps the gathered ``dst``/weights/hidden fingerprints
 to the slot layout of one destination rank.
@@ -17,6 +22,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import torch
+
+# An Ascend server is 8 consecutive ranks; see npu_patch.planning.RANKS_PER_SERVER.
+RANKS_PER_SERVER = 8
 
 # Bound the [chunk, R] destination-search workspace of the route model: a
 # 65536-route chunk is 4 MiB of int64 boundaries for R=8.
@@ -163,19 +171,29 @@ def plan_layout(
     return cu, expert_off
 
 
-def _first_route_per_destination(dest_sk: torch.Tensor) -> torch.Tensor:
-    """``[S, K]`` bool: first top-k route of each token to a destination rank.
+def _first_route_per_domain(
+    dest_sk: torch.Tensor, ranks_per_server: int = 1
+) -> torch.Tensor:
+    """``[S, K]`` bool: first top-k route of each token into a dedup domain.
 
-    Stable: the first entry in top-k order is canonical; later routes to the
-    same destination rank are duplicates.
+    Stable: the first entry in top-k order is canonical; later routes into the
+    same domain (one rank, or one 8-rank server) are duplicates.  Matches the
+    planning kernel's ``DedupRouteTileSimt`` (first positive route per token and
+    domain wins, later ones are encoded as ``~raw``).
     """
-    order = torch.argsort(dest_sk, dim=1, stable=True)
-    sorted_dest = dest_sk.gather(1, order)
-    first_sorted = torch.ones_like(sorted_dest, dtype=torch.bool)
-    first_sorted[:, 1:] = sorted_dest[:, 1:] != sorted_dest[:, :-1]
+    domain = dest_sk if ranks_per_server == 1 else dest_sk // ranks_per_server
+    order = torch.argsort(domain, dim=1, stable=True)
+    sorted_domain = domain.gather(1, order)
+    first_sorted = torch.ones_like(sorted_domain, dtype=torch.bool)
+    first_sorted[:, 1:] = sorted_domain[:, 1:] != sorted_domain[:, :-1]
     first = torch.empty_like(first_sorted)
     first.scatter_(1, order, first_sorted)
     return first
+
+
+def _first_route_per_destination(dest_sk: torch.Tensor) -> torch.Tensor:
+    """Rank-level shorthand for :func:`_first_route_per_domain`."""
+    return _first_route_per_domain(dest_sk, 1)
 
 
 def _route_destinations(
@@ -184,17 +202,21 @@ def _route_destinations(
     alloc: torch.Tensor,
     expert_off: torch.Tensor,
     NvS: int,
+    *,
+    dedup_mode: str = "rank",
+    ranks_per_server: int = RANKS_PER_SERVER,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Expected per-route destination/loff/canonical flags for every rank.
 
     Returns ``(dest, loff, canonical, raw)``, each ``[R, N]`` with
     ``N = S * K``: destination rank, offset inside the destination layout,
-    first-route-to-destination flag (canonical vs duplicate) and the
+    first-route-to-dedup-domain flag (canonical vs duplicate) and the
     un-encoded ``dest * NvS + loff``.
     """
     R, S, K = topk_all.shape
     N = S * K
     E = alloc.shape[0]
+    domain_width = ranks_per_server if dedup_mode == "server" else 1
     alloc_cumsum = alloc.cumsum(1)
     tpe_cumsum = tpe_all.to(torch.int64).cumsum(0)
     prev_count = torch.zeros(R, E, dtype=torch.int64)
@@ -225,7 +247,9 @@ def _route_destinations(
             torch.zeros_like(d),
         )
         loff[r] = expert_off[d, experts] + g - prev_alloc
-        canonical[r] = _first_route_per_destination(d.view(S, K)).reshape(-1)
+        canonical[r] = _first_route_per_domain(
+            d.view(S, K), domain_width
+        ).reshape(-1)
 
     raw = dest * NvS + loff
     return dest, loff, canonical, raw
@@ -243,16 +267,34 @@ def dedup_pairs(
     rank: int,
     S: int,
     NvS: int,
-) -> tuple[torch.Tensor, tuple[int, int]]:
+    *,
+    dedup_mode: str = "rank",
+    ranks_per_server: int = RANKS_PER_SERVER,
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Expected dedup table for one destination rank, as semantic pairs.
 
-    Returns ``(pairs, (n_groups, n_dups))`` where ``pairs`` is a lexicographically
-    sorted ``[n_dups, 2]`` int64 tensor of ``(primary_loff, duplicate_loff)``.
+    Returns ``(pairs, counts)``.  ``pairs`` is a ``[n_dups, 2]`` int64 tensor of
+    ``(primary_loff, duplicate_address)`` sorted by ``(primary, address)``.
     Group order is irrelevant (the kernel assigns it with atomics), so only the
-    ``primary -> {dups}`` mapping is compared.
+    ``primary -> {dups}`` mapping is compared.  ``counts`` is
+    ``[n_groups, n_dups]`` for ``rank`` dedup and
+    ``[n_groups, n_dups, P_0 .. P_{R-1}]`` for ``server`` dedup, where ``P_src``
+    counts this rank's groups whose token source is below ``src`` (the dispatch
+    kernel waits on that prefix).
+
+    ``duplicate_address`` is the in-rank loff for ``rank`` dedup and the full
+    ``dest * NvS + loff`` address for ``server`` dedup, because a server group
+    may own members on sibling ranks.
     """
     R, N = dest.shape
     K = N // S
+    if dedup_mode == "server":
+        return _server_dedup_pairs(
+            dest, loff, canonical, rank, S, NvS, ranks_per_server
+        )
+    if dedup_mode != "rank":
+        raise ValueError(f"unsupported dedup_mode: {dedup_mode!r}")
+
     src = torch.arange(R, dtype=torch.int64).view(R, 1).expand(R, N)
     token = torch.arange(N, dtype=torch.int64).view(1, N) // K
     # Group id: (src rank, token, destination rank).
@@ -271,14 +313,79 @@ def dedup_pairs(
     dup_loffs = loff[dup_mask]
     n_dups = int(dup_keys.numel())
     if n_dups == 0:
-        empty = torch.zeros(0, 2, dtype=torch.int64)
-        return empty, (0, 0)
+        return (torch.zeros(0, 2, dtype=torch.int64),
+                torch.tensor([0, 0], dtype=torch.int64))
 
     uniq, inverse = torch.unique(dup_keys, return_inverse=True)
     pair_primary = primary[uniq][inverse]
     pairs = torch.stack((pair_primary, dup_loffs), dim=1)
     pairs = pairs[torch.argsort(pairs[:, 0] * NvS + pairs[:, 1])]
-    return pairs, (int(uniq.numel()), n_dups)
+    counts = torch.tensor([int(uniq.numel()), n_dups], dtype=torch.int64)
+    return pairs, counts
+
+
+def _server_dedup_pairs(
+    dest: torch.Tensor,
+    loff: torch.Tensor,
+    canonical: torch.Tensor,
+    rank: int,
+    S: int,
+    NvS: int,
+    ranks_per_server: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Server-dedup tables for one destination rank (see :func:`dedup_pairs`).
+
+    Groups are keyed by ``(source rank, token, destination server)`` and owned
+    by the group's primary destination rank; every non-primary member of an
+    owned group appears in ``dup_loffs`` as a full address, including members
+    that live on sibling ranks.
+    """
+    R, N = dest.shape
+    K = N // S
+    num_domains = (R + ranks_per_server - 1) // ranks_per_server
+    domain = dest // ranks_per_server
+    token = torch.arange(N, dtype=torch.int64).view(1, N) // K
+    full = (dest * NvS + loff).reshape(-1)
+
+    per_source_groups = torch.zeros(R, dtype=torch.int64)
+    pieces: list[torch.Tensor] = []
+    for source in range(R):
+        canon = canonical[source].reshape(-1)
+        # Group key inside one source: (local token, destination server).
+        key = token[0] * num_domains + domain[source].reshape(-1)
+        size = S * num_domains
+        prim_loff = torch.zeros(size, dtype=torch.int64)
+        prim_dest = torch.zeros(size, dtype=torch.int64)
+        prim_seen = torch.zeros(size, dtype=torch.bool)
+        prim_loff[key[canon]] = loff[source].reshape(-1)[canon]
+        prim_dest[key[canon]] = dest[source].reshape(-1)[canon]
+        prim_seen[key[canon]] = True
+
+        dups = torch.nonzero(~canon, as_tuple=False).flatten()
+        if dups.numel() == 0:
+            continue
+        dup_key = key[dups]
+        owned = prim_seen[dup_key] & (prim_dest[dup_key] == rank)
+        if not bool(owned.any()):
+            continue
+        dup_key = dup_key[owned]
+        dup_index = source * N + dups[owned]
+        pieces.append(torch.stack(
+            (prim_loff[dup_key], full[dup_index]), dim=1))
+        per_source_groups[source] = int(torch.unique(dup_key).numel())
+
+    if pieces:
+        pairs = torch.cat(pieces)
+        pairs = pairs[torch.argsort(pairs[:, 0] * (NvS * R) + pairs[:, 1])]
+    else:
+        pairs = torch.zeros(0, 2, dtype=torch.int64)
+    prefixes = per_source_groups.cumsum(0) - per_source_groups
+    counts = torch.cat((
+        torch.tensor([int(per_source_groups.sum()), int(pairs.shape[0])],
+                     dtype=torch.int64),
+        prefixes,
+    ))
+    return pairs, counts
 
 
 def plan_dedup_pairs(
@@ -286,21 +393,59 @@ def plan_dedup_pairs(
     dup_loffs: torch.Tensor,
     dup_counts: torch.Tensor,
     NvS: int,
-) -> tuple[torch.Tensor, tuple[int, int], list[str]]:
+    *,
+    R: int | None = None,
+    dedup_mode: str = "rank",
+    ranks_per_server: int = RANKS_PER_SERVER,
+) -> tuple[torch.Tensor, torch.Tensor, list[str]]:
     """Normalize a kernel-plan dedup table to the same semantic pair form.
 
     Also validates the table's structure (compact prefixes, group ranges,
-    duplicate offsets in range), returning human-readable errors.
+    duplicate addresses in range) and returns the full count row, so both
+    dedup modes compare with the reference model: ``[G, D]`` for ``rank`` and
+    ``[G, D, P_0 .. P_{R-1}]`` for ``server``.
     """
     errors: list[str] = []
-    n_groups = int(dup_counts[0])
-    n_dups = int(dup_counts[1])
-    if not 0 <= n_groups <= NvS:
-        errors.append(f"dup group count {n_groups} out of [0, {NvS}]")
-    if not 0 <= n_dups <= NvS:
-        errors.append(f"dup loff count {n_dups} out of [0, {NvS}]")
+    counts_all = dup_counts.to(torch.int64)
+    empty = torch.zeros(0, 2, dtype=torch.int64)
+    if dedup_mode == "rank":
+        if counts_all.numel() != 2:
+            errors.append(
+                f"rank dedup dup_counts must have 2 entries, got {counts_all.numel()}")
+            return empty, counts_all, errors
+        group_capacity = NvS
+        dup_capacity = NvS
+        address_limit = NvS
+    elif dedup_mode == "server":
+        if R is None:
+            raise ValueError("server dedup table checks require R")
+        if counts_all.numel() != R + 2:
+            errors.append(
+                f"server dedup dup_counts must have R+2={R + 2} entries, "
+                f"got {counts_all.numel()}")
+            return empty, counts_all, errors
+        group_capacity = NvS
+        dup_capacity = ranks_per_server * NvS
+        address_limit = R * NvS
+    else:
+        raise ValueError(f"unsupported dedup_mode: {dedup_mode!r}")
+
+    n_groups = int(counts_all[0])
+    n_dups = int(counts_all[1])
+    if not 0 <= n_groups <= group_capacity:
+        errors.append(f"dup group count {n_groups} out of [0, {group_capacity}]")
+    if not 0 <= n_dups <= dup_capacity:
+        errors.append(f"dup loff count {n_dups} out of [0, {dup_capacity}]")
+    if dedup_mode == "server":
+        prefixes = counts_all[2:]
+        if int(prefixes[0]) != 0:
+            errors.append("server dup source prefixes must start at 0")
+        if bool((prefixes[1:] < prefixes[:-1]).any()):
+            errors.append("server dup source prefixes are not monotonic")
+        if int(prefixes[-1]) > max(n_groups, 0):
+            errors.append("server dup source prefix exceeds the group count")
     if errors:
-        return torch.zeros(0, 2, dtype=torch.int64), (n_groups, n_dups), errors
+        return empty, counts_all, errors
 
     groups = dup_groups[:n_groups].to(torch.int64)
     prim = groups[:, 0]
@@ -327,14 +472,17 @@ def plan_dedup_pairs(
             errors.append("dup group references loffs outside the compact prefix")
             dup_idx = dup_idx.clamp(0, max(n_dups - 1, 0))
         dup_values = dup_loffs[dup_idx].to(torch.int64)
+        if bool(((dup_values < 0) | (dup_values >= address_limit)).any()):
+            errors.append(
+                f"dup addresses out of [0, {address_limit}) for {dedup_mode} dedup")
         pairs = torch.stack((torch.repeat_interleave(prim, counts), dup_values), 1)
         if int(torch.unique(dup_values).numel()) != total:
             errors.append("dup_loffs lists the same duplicate row twice")
-        pairs = pairs[torch.argsort(pairs[:, 0] * NvS + pairs[:, 1])]
+        pairs = pairs[torch.argsort(pairs[:, 0] * address_limit + pairs[:, 1])]
     else:
-        pairs = torch.zeros(0, 2, dtype=torch.int64)
+        pairs = empty
 
-    return pairs, (n_groups, n_dups), errors
+    return pairs, counts_all, errors
 
 
 @dataclass(frozen=True)
@@ -350,7 +498,8 @@ class PlanExpectation:
     canonical: torch.Tensor        # [R, N] bool
     dst: torch.Tensor              # [R, N] expected encoded dst
     dedup_pairs: torch.Tensor      # [n_dups, 2] for this rank's destination
-    dedup_counts: tuple[int, int]
+    dedup_counts: torch.Tensor     # [2] rank / [R+2] server count row
+    dedup_mode: str
     tpe_global: torch.Tensor       # [E]
 
 
@@ -360,6 +509,8 @@ def plan_expectation(
     *,
     rank: int,
     NvS: int,
+    dedup_mode: str = "rank",
+    ranks_per_server: int = RANKS_PER_SERVER,
 ) -> PlanExpectation:
     """Build the expected plan for every rank from the full routing."""
     topk_all = topk_all.to(torch.int64)
@@ -372,10 +523,14 @@ def plan_expectation(
     experts_to_copy = prefetch_experts(alloc, R, E, B)
     cu_seqlens, expert_off = plan_layout(alloc, experts_to_copy, R, E, B)
     dest, loff, canonical, raw = _route_destinations(
-        topk_all, tpe_all, alloc, expert_off, NvS
+        topk_all, tpe_all, alloc, expert_off, NvS,
+        dedup_mode=dedup_mode, ranks_per_server=ranks_per_server,
     )
     dst = encode_dst(raw, canonical)
-    pairs, counts = dedup_pairs(dest, loff, canonical, rank, S, NvS)
+    pairs, counts = dedup_pairs(
+        dest, loff, canonical, rank, S, NvS,
+        dedup_mode=dedup_mode, ranks_per_server=ranks_per_server,
+    )
     return PlanExpectation(
         alloc=alloc,
         experts_to_copy=experts_to_copy,
@@ -387,6 +542,7 @@ def plan_expectation(
         dst=dst,
         dedup_pairs=pairs,
         dedup_counts=counts,
+        dedup_mode=dedup_mode,
         tpe_global=tpe_all.sum(0),
     )
 

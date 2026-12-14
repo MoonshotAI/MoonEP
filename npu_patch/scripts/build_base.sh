@@ -11,6 +11,7 @@
 #   2. git submodule update --init --recursive (cann/shmem, catlass)
 #   3. build cann/shmem for the SoC -> npu_patch/3rdparty/shmem/install
 #   4. cmake -S npu_patch/native -B <build dir> -> ascend_moonep_kernels
+#      plus ascend_moonep_kernels_server_dedup on Ascend950
 #   5. stage the kernel + shmem .so into npu_patch/lib
 #   6. pip install -e . (compiles the npu_patch._C NPU extension)
 #
@@ -136,7 +137,7 @@ if [[ ! -f "${RUNTIME_INCLUDE_DIR}/rt.h" ]]; then
 fi
 
 # 2. Dependency trees (git submodules).
-if [[ -d "${ROOT_DIR}/.git" ]]; then
+if [[ -e "${ROOT_DIR}/.git" ]]; then
     echo "[INFO] git submodule update --init --recursive"
     git -C "${ROOT_DIR}" submodule update --init --recursive || \
         echo "[WARN] submodule update failed; continue if 3rdparty is already present."
@@ -179,10 +180,16 @@ if [[ -n "${ASCEND_MOONEP_RUNTIME_INCLUDE_DIR:-}" ]]; then
     CMAKE_ARGS+=(-DASCEND_MOONEP_RUNTIME_INCLUDE_DIR="${ASCEND_MOONEP_RUNTIME_INCLUDE_DIR}")
 fi
 cmake "${CMAKE_ARGS[@]}"
-cmake --build "${BUILD_DIR}" --target ascend_moonep_kernels --parallel
+kernel_targets=(ascend_moonep_kernels)
+if [[ "${ARCH}" == "a5" ]]; then
+    kernel_targets+=(ascend_moonep_kernels_server_dedup)
+fi
+cmake --build "${BUILD_DIR}" --target "${kernel_targets[@]}" --parallel
 
 mkdir -p "${LIB_TARGET}"
-cp "${BUILD_DIR}/lib/libascend_moonep_kernels.so" "${LIB_TARGET}/"
+for target in "${kernel_targets[@]}"; do
+    cp "${BUILD_DIR}/lib/lib${target}.so" "${LIB_TARGET}/"
+done
 find "${SHMEM_HOME_PATH}/shmem/lib" \
     -maxdepth 1 \( -type f -o -type l \) \( -name "*.so" -o -name "*.so.*" \) \
     -exec cp -P {} "${LIB_TARGET}/" \;
@@ -210,4 +217,6 @@ python -m pip install -e . --no-build-isolation --no-deps
 popd >/dev/null
 
 echo "[INFO] Build completed."
-echo "[INFO] Kernel library: ${LIB_TARGET}/libascend_moonep_kernels.so"
+for target in "${kernel_targets[@]}"; do
+    echo "[INFO] Kernel library: ${LIB_TARGET}/lib${target}.so"
+done

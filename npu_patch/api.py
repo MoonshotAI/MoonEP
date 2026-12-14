@@ -25,7 +25,9 @@ from ._common import (
     BARRIER_SLOTS,
     OP_WS_BYTES_DEFAULT,
     cross_rank_barrier,
+    dispatch_sync_buffer_nbytes,
     record_streams,
+    validate_server_dispatch_ranks,
 )
 from .buffer_c import (
     _OWNER_SOURCE_VA_ATTR,
@@ -35,7 +37,7 @@ from .buffer_c import (
     create_vmm_physical,
     map_to_sym_ptr,
 )
-from .planning import MoonEPCommPlan, allocate_planning_outputs
+from .planning import RANKS_PER_SERVER, MoonEPCommPlan, allocate_planning_outputs
 from .ops import (
     CombineOp,
     DispatchOp,
@@ -44,7 +46,8 @@ from .ops import (
     PrefetchOp,
 )
 from .launchers import planning_workspace_sizes
-from .shmem_runtime import ShmemRuntime
+from .combine import combine_put_workspace_bytes
+from .shmem_runtime import ShmemRuntime, publish_dedup_env
 from .buffer_bindings import (
     CommBuffers, ExpertPointerBinding, GradReduceBinding, WeightPrefetchBinding, comm_context, overlaps,
     symmetric_source, tensor_signature, validate_unchanged,
@@ -53,6 +56,8 @@ from .buffer_bindings import (
 logger = logging.getLogger(__name__)
 
 _COMBINE_SYNC_BYTES_PER_RANK = 16 * 2 * 512
+_SERVER_COMBINE_SYNC_BYTES_PER_RANK = 16 * 6 * 512
+_SERVER_COMBINE_LOCAL_SYNC_BYTES = 16 * 4 * 512
 
 def _is_ascend950(device: int, props) -> bool:
     names = [os.environ.get("SOC_VERSION", ""), os.environ.get("ASCEND_SOC_VERSION", ""),
@@ -102,10 +107,59 @@ def _op_ws_bytes_from_env(default: int = OP_WS_BYTES_DEFAULT) -> int:
     return int(raw)
 
 
+def _validate_dedup_config(
+    dedup_mode: str,
+    ranks_per_server: int,
+    R: int,
+    udma_supported: bool,
+) -> None:
+    """Validate the Buffer-level dedup domain.
+
+    The dedup domain is fixed once, at Buffer construction. Rank-level dedup is
+    the default and reproduces the local code path; server-level dedup groups
+    ``ranks_per_server`` consecutive ranks (8, the compiled kernel ABI) into one
+    board. Per-op UDMA requirements are intentionally *not* checked here: a
+    server plan can be used by Combine-only workloads (``use_udma=False`` with
+    ``combine_use_udma=True``), and dispatch/combine validate their own engine
+    at the call site.
+    """
+    if dedup_mode not in ("rank", "server"):
+        raise ValueError(
+            f"dedup_mode must be 'rank' or 'server', got {dedup_mode!r}")
+    if isinstance(ranks_per_server, bool) or not isinstance(ranks_per_server, int):
+        raise TypeError(
+            "ranks_per_server must be an int, got "
+            f"{type(ranks_per_server).__name__}")
+    if ranks_per_server <= 0:
+        raise ValueError(
+            f"ranks_per_server must be positive, got {ranks_per_server}")
+    if dedup_mode != "server":
+        return
+    if ranks_per_server != RANKS_PER_SERVER:
+        raise NotImplementedError(
+            "server dedup kernels are compiled for "
+            f"{RANKS_PER_SERVER} ranks/server; got ranks_per_server="
+            f"{ranks_per_server}. Changing this requires the kernel ABI to "
+            "carry the server size (tiling), which is out of scope here.")
+    if R <= 0 or R % ranks_per_server != 0:
+        raise ValueError(
+            f"server dedup requires num_ep_ranks divisible by "
+            f"{ranks_per_server}, got {R}")
+    if not udma_supported:
+        raise RuntimeError(
+            "server dedup requires the UDMA (Ascend 950) backend; this device "
+            "does not support it")
+
+
 def _validate_plan_layout(ctx: dict, plan: MoonEPCommPlan) -> None:
-    """Require a saved plan to match the Buffer's fixed token layout."""
+    """Require a saved plan to match the Buffer's layout and dedup domain."""
     if not isinstance(plan, MoonEPCommPlan):
         raise TypeError("expected a MoonEPCommPlan")
+    dedup_mode = ctx.get('dedup_mode', 'rank')
+    if plan.dedup_mode != dedup_mode:
+        raise ValueError(
+            f"plan uses {plan.dedup_mode} dedup, but this Buffer was "
+            f"constructed with dedup_mode={dedup_mode!r}")
     identity = (plan.N, plan.R, plan.E, plan.B, plan.NvS, plan.K)
     expected = tuple(int(ctx[name]) for name in ('N', 'R', 'E', 'B', 'NvS', 'K'))
     if tuple(int(value) for value in identity) != expected:
@@ -180,6 +234,8 @@ def _create_context(
     use_udma: bool = True,
     udma_flags: dict | None = None,
     barrier_mode: str | None = None,
+    dedup_mode: str = "rank",
+    ranks_per_server: int = RANKS_PER_SERVER,
 ) -> dict:
     """Pre-allocate all shmem symmetric chunks and local temp buffers.
 
@@ -214,6 +270,9 @@ def _create_context(
     max_sms = getattr(props, "multi_processor_count", 32)
     num_sms_dedup = _num_sms_dedup_from_env(max_sms)
     udma_supported = _is_ascend950(device, props)
+    _validate_dedup_config(dedup_mode, ranks_per_server, R, udma_supported)
+    server_dedup = dedup_mode == "server"
+
     ctx_udma_flags = {'planning': False, 'dispatch': True, 'combine': True,
                       'prefetch': True, 'grad_reduce': True}
     requested_udma = {name: bool(use_udma) for name in ctx_udma_flags}
@@ -256,7 +315,7 @@ def _create_context(
     )
     barrier_mode = _extend_context(num_sms, barrier_mode=barrier_mode)
     planning_local_elems, planning_symmetric_bytes = planning_workspace_sizes(
-        S, K, E, NvS, R, num_sms
+        S, K, E, NvS, R, num_sms, server_dedup=server_dedup
     )
     # ================================================================
     # Allocate communication chunks as CANN VMM physical chunks (collective).
@@ -281,17 +340,25 @@ def _create_context(
     # Combine owns a separate grant/done cacheline pool.  Keeping this distinct
     # from dispatch prevents the two protocols from sharing flag generations or
     # becoming coupled through their unrelated layouts.
-    combine_sync_buffer, _, _ = create_vmm_physical(
-        [R * _COMBINE_SYNC_BYTES_PER_RANK], torch.uint8, device)
+    combine_sync_bytes = R * _COMBINE_SYNC_BYTES_PER_RANK
+    if server_dedup:
+        combine_sync_bytes = R * _SERVER_COMBINE_SYNC_BYTES_PER_RANK + _SERVER_COMBINE_LOCAL_SYNC_BYTES
+    combine_sync_buffer, _, _ = create_vmm_physical([combine_sync_bytes], torch.uint8, device)
     combine_sync_buffer.zero_()
     vmm_chunks['combine_sync_buffer'] = combine_sync_buffer._vmm_allocation
 
     # Dispatch sync_buffer: Token control region followed by the four-round
     # local sync region for the 16 Token AIVs.
     dispatch_sync_buffer, _, _ = create_vmm_physical(
-        [R * 16 * 6 * 512 + 16 * 4 * 512], torch.uint8, device)
+        [dispatch_sync_buffer_nbytes(R, server_dedup=server_dedup)], torch.uint8, device)
     dispatch_sync_buffer.zero_()
     vmm_chunks['dispatch_sync_buffer'] = dispatch_sync_buffer._vmm_allocation
+    if server_dedup and effective_udma['combine']:
+        combine_workspace, _, _ = create_vmm_physical(
+            [combine_put_workspace_bytes(NvS, H, R, K)], torch.uint8, device)
+        vmm_chunks['combine_workspace'] = combine_workspace._vmm_allocation
+    else:
+        combine_workspace = None
     # Zero this rank's barrier words (writes through to the VMM source VA).
     barrier_buf.zero_()
 
@@ -323,6 +390,8 @@ def _create_context(
         'N': N, 'NvS': NvS,
         'num_sms': num_sms,
         'num_sms_dedup': num_sms_dedup,
+        'dedup_mode': dedup_mode,
+        'ranks_per_server': ranks_per_server,
         'device': device,
         '_udma_supported': udma_supported,
         '_udma_ctx_flags': ctx_udma_flags,
@@ -338,6 +407,7 @@ def _create_context(
         'weights_buf': weights_buf,
         'barrier_buf': barrier_buf,
         'combine_sync_buffer': combine_sync_buffer,
+        'combine_workspace': combine_workspace,
         'dispatch_sync_buffer': dispatch_sync_buffer,
         'shmem_chunks': [
             hidden_buf,
@@ -345,7 +415,7 @@ def _create_context(
             barrier_buf,
             combine_sync_buffer,
             dispatch_sync_buffer,
-        ],
+        ] + ([combine_workspace] if combine_workspace is not None else []),
         # CANN VMM allocations (source_va + mem_handle + shareable_va):
         # collected by the framework for buffer-backed shmem init
         # (ShmemRuntime.init_with_buffer); Buffer.destroy reverses the VMM ops.
@@ -378,6 +448,7 @@ def _create_context(
         ),
     }
     _log_context_buffer_size(ctx)
+    publish_dedup_env(dedup_mode)
     return ctx
 
 
@@ -426,6 +497,9 @@ class Buffer:
         enable_pdl: bool = True,
         explicitly_destroy: bool = False,
         rank: int | None = None,
+        *,
+        dedup_mode: str = "rank",
+        ranks_per_server: int = RANKS_PER_SERVER,
         **kwargs,
     ):
         """Allocate and hold all communication buffers.
@@ -485,6 +559,8 @@ class Buffer:
             rank=rank,
             use_udma=use_udma,
             udma_flags=udma_flags,
+            dedup_mode=dedup_mode,
+            ranks_per_server=ranks_per_server,
             barrier_mode=barrier_mode,
         )
         self._comm_stream = torch_npu.npu.Stream(
@@ -492,6 +568,19 @@ class Buffer:
             priority=self.comm_stream_priority,
         )
         _C._set_world_barrier_policy(self._ctx['barrier_mode'], self._ctx['num_sms'])
+
+    @property
+    def dedup_mode(self) -> str:
+        """Dedup domain of this Buffer (``"rank"`` or ``"server"``).
+
+        Fixed at construction; no Buffer method takes a dedup argument.
+        """
+        return self._require_ctx()['dedup_mode']
+
+    @property
+    def ranks_per_server(self) -> int:
+        """Number of cards in one server for server-level dedup (8)."""
+        return int(self._require_ctx()['ranks_per_server'])
 
     @property
     def destroyed(self) -> bool:
@@ -540,8 +629,11 @@ class Buffer:
             'barrier_buf',
             'combine_sync_buffer',
             'dispatch_sync_buffer',
+            'combine_workspace',
         ):
-            allocation = ctx['vmm_chunks'][name]
+            allocation = ctx['vmm_chunks'].get(name)
+            if allocation is None:
+                continue
             sym = map_to_sym_ptr(allocation.source_va, name)
             src = ctx[name]
             ctx[name] = create_sym_tensor_from_ptr(
@@ -600,6 +692,7 @@ class Buffer:
             'barrier_buf',
             'combine_sync_buffer',
             'dispatch_sync_buffer',
+            'combine_workspace',
         ):
             allocation = ctx['vmm_chunks'].get(name)
             if allocation is not None:
@@ -618,6 +711,7 @@ class Buffer:
             'combine_sync_buffer',
             'planning_workspace',
             'dispatch_sync_buffer',
+            'combine_workspace',
         ):
             ctx.pop(key, None)
         ctx.clear()
@@ -944,7 +1038,7 @@ class Buffer:
         if planning_args is not None:
             topk_flat, tokens_per_expert, cu_seqlens = planning_args
             ctx['kernels']['planning'].compute(
-                ctx, topk_flat, tokens_per_expert, cu_seqlens, plan,
+                ctx.get('_comm_owner_ctx', ctx), topk_flat, tokens_per_expert, cu_seqlens, plan,
                 shmem_instance_id=0)
 
         ctx['kernels']['dispatch'].compute(
@@ -1084,6 +1178,9 @@ class Buffer:
         ``source = (expert%epn)*H*Hp`` (analysis §4.2).
         """
         self._ensure_shmem_views()
+        server_dedup = ctx['dedup_mode'] == 'server'
+        if server_dedup:
+            cross_rank_barrier(ctx, torch_npu.npu.current_stream().npu_stream)
         E = int(ctx['E'])
         local_experts = experts_to_copy[int(ctx['rank'])]  # this rank's [B] row
         # The op layer requires shmem tensors pointing at the "local part of
@@ -1127,6 +1224,8 @@ class Buffer:
                 local_experts,
                 shmem_instance_id=0,
             )
+        if server_dedup:
+            cross_rank_barrier(ctx, torch_npu.npu.current_stream().npu_stream)
 
     def _run_reduce_grad_on_current_stream(
         self,
@@ -1149,6 +1248,8 @@ class Buffer:
         ``experts_to_copy`` still carries the full ``[R, B]`` plan.
         """
         self._ensure_shmem_views()
+        if ctx['dedup_mode'] == 'server':
+            cross_rank_barrier(ctx, torch_npu.npu.current_stream().npu_stream)
         rank = int(ctx['rank'])
         E = int(ctx['E'])
         R = int(ctx['R'])
@@ -1230,6 +1331,11 @@ class Buffer:
         carrier capacity before including it in downstream computation.
         """
         ctx = self._require_ctx()
+        if ctx['dedup_mode'] == 'server':
+            validate_server_dispatch_ranks(int(ctx['R']))
+            if not ctx['_dispatch_use_udma']:
+                raise ValueError('server dedup requires UDMA dispatch')
+
         comm_buffers = getattr(self, '_comm_buffers', None)
         self._ensure_shmem_views()
 
@@ -1386,6 +1492,21 @@ class Buffer:
         done = self._comm_stream.record_event()
 
         return done
+
+    def prepare_combine_plan(self, plan: MoonEPCommPlan):
+        """Collectively prepare manually built routes before UDMA combine.
+
+        All ranks call after dst is ready. Ordinary dispatch planning does this
+        automatically, and plan.clone() preserves those prepared tables locally.
+        No preparation is hidden inside the combine timed loop.
+        """
+        ctx = self._require_ctx()
+        self._ensure_shmem_views()
+        if not ctx['_combine_use_udma']:
+            raise RuntimeError('prepare_combine_plan requires UDMA combine')
+        _validate_plan_layout(ctx, plan)
+        from .planning import prepare_combine_plan
+        return prepare_combine_plan(ctx, plan)
 
     def combine(
         self,

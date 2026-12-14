@@ -23,7 +23,8 @@ MoonEPDispatch(
     int64_t R,
     int64_t rank,
     bool use_udma,
-    int64_t num_sms = 32);
+    int64_t num_sms = 32,
+    bool server_dedup = false);
 
 void
 MoonEPDispatchProfile(
@@ -42,6 +43,7 @@ MoonEPDispatchProfile(
     int64_t K,
     int64_t R,
     int64_t rank,
-    bool use_udma);
+    bool use_udma,
+    bool server_dedup);
 
 }  // namespace ascend_moonep::ops

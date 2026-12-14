@@ -79,7 +79,7 @@ void LaunchMoonEPDispatchKernel(
             const_cast<ascend_moonep::MoonEPDispatchTilingData*>(&tiling)));
 }
 
-void LaunchMoonEPDispatchUdmaKernel(
+void LaunchMoonEPDispatchUdmaLegacyKernel(
     torch::Tensor hidden_sh,
     torch::Tensor route_weights,
     torch::Tensor dst,
@@ -117,7 +117,7 @@ void LaunchMoonEPDispatchUdmaKernel(
 #endif
 }
 
-void LaunchMoonEPDispatchUdmaProfileKernel(
+void LaunchMoonEPDispatchUdmaLegacyProfileKernel(
     torch::Tensor hidden_sh,
     torch::Tensor route_weights,
     torch::Tensor dst,
@@ -158,7 +158,81 @@ void LaunchMoonEPDispatchUdmaProfileKernel(
 #endif
 }
 
-void LaunchPlanningKernel(
+void LaunchMoonEPDispatchUdmaServerDedupKernel(
+    torch::Tensor hidden_sh,
+    torch::Tensor route_weights,
+    torch::Tensor dst,
+    torch::Tensor dup_groups,
+    torch::Tensor dup_loffs,
+    torch::Tensor dup_counts,
+    torch::Tensor hidden_buf,
+    torch::Tensor route_weights_buf,
+    torch::Tensor sync_buffer,
+    const ascend_moonep::MoonEPDispatchTilingData& tiling,
+    uint64_t magic) {
+#if defined(ASCEND_MOONEP_UDMA)
+    aclrtStream stream = GetCurrentAclStream();
+    moonep_dispatch_udma_server_dedup_kernel_do(
+        stream,
+        BytePtr(hidden_sh.data_ptr()),
+        BytePtr(route_weights.data_ptr()),
+        BytePtr(dst.data_ptr()),
+        BytePtr(dup_groups.data_ptr()),
+        BytePtr(dup_loffs.data_ptr()),
+        BytePtr(dup_counts.data_ptr()),
+        BytePtr(hidden_buf.data_ptr()),
+        BytePtr(route_weights_buf.data_ptr()),
+        BytePtr(sync_buffer.data_ptr()),
+        reinterpret_cast<uint8_t*>(
+            const_cast<ascend_moonep::MoonEPDispatchTilingData*>(&tiling)),
+        magic);
+#else
+    (void)hidden_sh; (void)route_weights; (void)dst; (void)dup_groups;
+    (void)dup_loffs; (void)dup_counts; (void)hidden_buf; (void)route_weights_buf;
+    (void)sync_buffer; (void)tiling; (void)magic;
+    TORCH_CHECK(false, "This kernel requires an Ascend950 UDMA build");
+#endif
+}
+
+void LaunchMoonEPDispatchUdmaServerDedupProfileKernel(
+    torch::Tensor hidden_sh,
+    torch::Tensor route_weights,
+    torch::Tensor dst,
+    torch::Tensor dup_groups,
+    torch::Tensor dup_loffs,
+    torch::Tensor dup_counts,
+    torch::Tensor hidden_buf,
+    torch::Tensor route_weights_buf,
+    torch::Tensor sync_buffer,
+    torch::Tensor profile_cycles,
+    const ascend_moonep::MoonEPDispatchTilingData& tiling,
+    uint64_t magic) {
+#if defined(ASCEND_MOONEP_UDMA)
+    aclrtStream stream = GetCurrentAclStream();
+    moonep_dispatch_udma_server_dedup_profile_kernel_do(
+        stream,
+        BytePtr(hidden_sh.data_ptr()),
+        BytePtr(route_weights.data_ptr()),
+        BytePtr(dst.data_ptr()),
+        BytePtr(dup_groups.data_ptr()),
+        BytePtr(dup_loffs.data_ptr()),
+        BytePtr(dup_counts.data_ptr()),
+        BytePtr(hidden_buf.data_ptr()),
+        BytePtr(route_weights_buf.data_ptr()),
+        BytePtr(sync_buffer.data_ptr()),
+        BytePtr(profile_cycles.data_ptr()),
+        reinterpret_cast<uint8_t*>(
+            const_cast<ascend_moonep::MoonEPDispatchTilingData*>(&tiling)),
+        magic);
+#else
+    (void)hidden_sh; (void)route_weights; (void)dst; (void)dup_groups;
+    (void)dup_loffs; (void)dup_counts; (void)hidden_buf; (void)route_weights_buf;
+    (void)sync_buffer; (void)profile_cycles; (void)tiling; (void)magic;
+    TORCH_CHECK(false, "This kernel requires an Ascend950 UDMA build");
+#endif
+}
+
+void LaunchPlanningLegacyKernel(
     torch::Tensor topk_idx,
     torch::Tensor dst,
     torch::Tensor cu_seqlens,
@@ -207,49 +281,126 @@ void LaunchPlanningKernel(
         ffts_addr);
 }
 
-void LaunchMoonEPUdmaCombineKernel(
-    torch::Tensor hidden_nvsh,
-    torch::Tensor route_weights_nvs,
-    torch::Tensor sync_buffer,
+void LaunchPlanningServerDedupKernel(
+    torch::Tensor topk_idx,
     torch::Tensor dst,
+    torch::Tensor cu_seqlens,
+    torch::Tensor experts_to_copy,
     torch::Tensor dup_groups,
     torch::Tensor dup_loffs,
     torch::Tensor dup_counts,
-    torch::Tensor output_sh,
-    torch::Tensor output_sk,
-    void* bandwidth_scratch,
-    const ascend_moonep::MoonEPUdmaCombineTilingData& tiling,
-    void* local_workspace,
-    uint64_t invocation_magic) {
+    torch::Tensor tpe_all,
+    torch::Tensor tpe_prefix,
+    torch::Tensor balance,
+    torch::Tensor z_tensor,
+    torch::Tensor alloc_tensor,
+    torch::Tensor alloc_cumsum,
+    torch::Tensor expert_offsets,
+    torch::Tensor core_expert_counts,
+    torch::Tensor dup_workspace,
+    torch::Tensor dup_key_workspace,
+    const ascend_moonep::PlanningTilingData& tiling,
+    void* symmetric_buffer,
+    uint64_t ffts_addr) {
 #if defined(ASCEND_MOONEP_UDMA)
-    TORCH_CHECK(local_workspace != nullptr, "local_workspace must not be null");
-    TORCH_CHECK(bandwidth_scratch != nullptr,
-                "bandwidth_scratch must not be null");
-
+    TORCH_CHECK(symmetric_buffer != nullptr,
+                "planning symmetric_buffer must not be null");
     aclrtStream stream = GetCurrentAclStream();
-    moonep_udma_combine_kernel_do(
+    planning_server_dedup_kernel_do(
         stream,
-        BytePtr(hidden_nvsh.data_ptr()),
-        BytePtr(route_weights_nvs.data_ptr()),
-        BytePtr(sync_buffer.data_ptr()),
+        BytePtr(topk_idx.data_ptr()),
+        BytePtr(symmetric_buffer),
         BytePtr(dst.data_ptr()),
+        BytePtr(cu_seqlens.data_ptr()),
+        BytePtr(experts_to_copy.data_ptr()),
         BytePtr(dup_groups.data_ptr()),
         BytePtr(dup_loffs.data_ptr()),
         BytePtr(dup_counts.data_ptr()),
-        BytePtr(output_sh.data_ptr()),
-        BytePtr(output_sk.data_ptr()),
-        BytePtr(local_workspace),
-        BytePtr(bandwidth_scratch),
+        BytePtr(tpe_all.data_ptr()),
+        BytePtr(tpe_prefix.data_ptr()),
+        BytePtr(balance.data_ptr()),
+        BytePtr(z_tensor.data_ptr()),
+        BytePtr(alloc_tensor.data_ptr()),
+        BytePtr(alloc_cumsum.data_ptr()),
+        BytePtr(expert_offsets.data_ptr()),
+        BytePtr(core_expert_counts.data_ptr()),
+        BytePtr(dup_workspace.data_ptr()),
+        BytePtr(dup_key_workspace.data_ptr()),
         reinterpret_cast<uint8_t*>(
-            const_cast<ascend_moonep::MoonEPUdmaCombineTilingData*>(&tiling)),
-        invocation_magic);
+            const_cast<ascend_moonep::PlanningTilingData*>(&tiling)),
+        ffts_addr);
 #else
-    (void)hidden_nvsh; (void)route_weights_nvs; (void)sync_buffer; (void)dst;
-    (void)dup_groups; (void)dup_loffs; (void)dup_counts; (void)output_sh;
-    (void)output_sk; (void)bandwidth_scratch; (void)tiling;
-    (void)local_workspace; (void)invocation_magic;
-    TORCH_CHECK(false,
-        "combine UDMA kernel support is not enabled in this build; "
-        "A2/A3 do not provide the UDMA combine kernel");
+    (void)topk_idx; (void)dst; (void)cu_seqlens; (void)experts_to_copy;
+    (void)dup_groups; (void)dup_loffs; (void)dup_counts; (void)tpe_all;
+    (void)tpe_prefix; (void)balance; (void)z_tensor; (void)alloc_tensor;
+    (void)alloc_cumsum; (void)expert_offsets; (void)core_expert_counts; (void)dup_workspace;
+    (void)dup_key_workspace; (void)tiling; (void)symmetric_buffer; (void)ffts_addr;
+    TORCH_CHECK(false, "This kernel requires an Ascend950 UDMA build");
+#endif
+}
+
+void LaunchMoonEPUdmaCombineServerDedupKernel(
+    torch::Tensor hidden, torch::Tensor weights, torch::Tensor dst,
+    torch::Tensor groups, torch::Tensor dups, torch::Tensor counts,
+    torch::Tensor out, torch::Tensor outw, torch::Tensor workspace,
+    torch::Tensor plan,
+    const ascend_moonep::MoonEPUdmaCombineTilingData& tiling,
+    uint64_t magic) {
+#if defined(ASCEND_MOONEP_UDMA)
+    moonep_udma_combine_server_dedup_kernel_do(
+        GetCurrentAclStream(), BytePtr(hidden.data_ptr()), BytePtr(weights.data_ptr()),
+        BytePtr(dst.data_ptr()), BytePtr(groups.data_ptr()), BytePtr(dups.data_ptr()),
+        BytePtr(counts.data_ptr()), BytePtr(out.data_ptr()), BytePtr(outw.data_ptr()),
+        BytePtr(workspace.data_ptr()), BytePtr(plan.data_ptr()),
+        reinterpret_cast<uint8_t*>(const_cast<ascend_moonep::MoonEPUdmaCombineTilingData*>(&tiling)),
+        magic);
+#else
+    (void)hidden; (void)weights; (void)dst; (void)groups;
+    (void)dups; (void)counts; (void)out; (void)outw;
+    (void)workspace; (void)plan; (void)tiling; (void)magic;
+    TORCH_CHECK(false, "This kernel requires an Ascend950 UDMA build");
+#endif
+}
+
+void LaunchMoonEPUdmaCombineLegacyKernel(
+    torch::Tensor hidden, torch::Tensor weights, torch::Tensor sync_buffer,
+    torch::Tensor dst, torch::Tensor groups, torch::Tensor dups,
+    torch::Tensor counts, torch::Tensor out, torch::Tensor outw,
+    void* bandwidth_scratch, void* local_workspace,
+    const ascend_moonep::MoonEPUdmaCombineTilingData& tiling,
+    uint64_t magic) {
+#if defined(ASCEND_MOONEP_UDMA)
+    TORCH_CHECK(bandwidth_scratch != nullptr,
+                "bandwidth_scratch must not be null");
+    TORCH_CHECK(local_workspace != nullptr, "local_workspace must not be null");
+    moonep_udma_combine_kernel_do(
+        GetCurrentAclStream(), BytePtr(hidden.data_ptr()), BytePtr(weights.data_ptr()),
+        BytePtr(sync_buffer.data_ptr()),
+        BytePtr(dst.data_ptr()), BytePtr(groups.data_ptr()), BytePtr(dups.data_ptr()),
+        BytePtr(counts.data_ptr()), BytePtr(out.data_ptr()), BytePtr(outw.data_ptr()),
+        BytePtr(local_workspace), BytePtr(bandwidth_scratch),
+        reinterpret_cast<uint8_t*>(const_cast<ascend_moonep::MoonEPUdmaCombineTilingData*>(&tiling)),
+        magic);
+#else
+    (void)hidden; (void)weights; (void)sync_buffer; (void)dst;
+    (void)groups; (void)dups; (void)counts; (void)out;
+    (void)outw; (void)bandwidth_scratch; (void)local_workspace; (void)tiling;
+    (void)magic;
+    TORCH_CHECK(false, "This kernel requires an Ascend950 UDMA build");
+#endif
+}
+
+void LaunchPlanningMetadataOnly(
+    torch::Tensor dst, torch::Tensor groups, torch::Tensor dups, torch::Tensor counts,
+    const ascend_moonep::PlanningTilingData& tiling) {
+#if defined(ASCEND_MOONEP_UDMA)
+    planning_server_dedup_kernel_do(GetCurrentAclStream(), nullptr, nullptr, BytePtr(dst.data_ptr()),
+        nullptr, nullptr, BytePtr(groups.data_ptr()), BytePtr(dups.data_ptr()), BytePtr(counts.data_ptr()),
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        reinterpret_cast<uint8_t*>(const_cast<ascend_moonep::PlanningTilingData*>(&tiling)), 0);
+#else
+    (void)dst; (void)groups; (void)dups; (void)counts;
+    (void)tiling;
+    TORCH_CHECK(false, "This kernel requires an Ascend950 UDMA build");
 #endif
 }

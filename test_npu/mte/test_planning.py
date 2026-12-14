@@ -35,7 +35,7 @@ from npu_patch.launchers import (
     launch_planning_op,
     planning_workspace_sizes,
 )
-from npu_patch.planning import allocate_planning_outputs
+from npu_patch.planning import RANKS_PER_SERVER, allocate_planning_outputs
 from generate_topk_routing import generate_topk_routing
 
 
@@ -294,6 +294,8 @@ def build_route_reference(
     alloc_cumsum: torch.Tensor,
     expert_offsets: torch.Tensor,
     NvS: int,
+    *,
+    ranks_per_domain: int = 1,
 ):
     world_size, num_tokens, num_topk = (int(v) for v in topk.shape)
     route_count = num_tokens * num_topk
@@ -349,10 +351,11 @@ def build_route_reference(
 
     raw_dst = raw_dst_flat.reshape(world_size, num_tokens, num_topk)
     dest_ranks = torch.div(raw_dst, NvS, rounding_mode="floor")
-    duplicate_mask = torch.zeros_like(dest_ranks, dtype=torch.bool)
+    domains = dest_ranks // ranks_per_domain
+    duplicate_mask = torch.zeros_like(domains, dtype=torch.bool)
     for kidx in range(1, num_topk):
         duplicate_mask[:, :, kidx] = (
-            dest_ranks[:, :, :kidx] == dest_ranks[:, :, kidx:kidx + 1]
+            domains[:, :, :kidx] == domains[:, :, kidx:kidx + 1]
         ).any(dim=2)
     dst = torch.where(duplicate_mask, -raw_dst - 1, raw_dst)
     return order, raw_dst, dst
@@ -362,39 +365,49 @@ def build_dup_reference_for_rank(
     raw_dst_by_route: torch.Tensor,
     NvS: int,
     dup_rank: int,
+    *,
+    ranks_per_domain: int = 1,
 ):
     world_size = int(raw_dst_by_route.shape[0])
     if dup_rank < 0 or dup_rank >= world_size:
         raise ValueError(f"dup_rank must be in [0, {world_size}), got {dup_rank}")
 
     dest_ranks = torch.div(raw_dst_by_route, NvS, rounding_mode="floor")
-    loffs = torch.remainder(raw_dst_by_route, NvS)
-    local_mask = dest_ranks == dup_rank
-    local_route_ordinals = local_mask.cumsum(dim=2)
-    routes_per_group = local_mask.sum(dim=2)
-    valid_groups = routes_per_group > 1
+    domain_mask = dest_ranks // ranks_per_domain == dup_rank // ranks_per_domain
+    primary_indices = domain_mask.to(torch.int64).argmax(dim=2, keepdim=True)
+    primary_raw = raw_dst_by_route.gather(2, primary_indices).squeeze(2)
+    routes_per_group = domain_mask.sum(dim=2)
+    # Each group belongs to the rank hosting its first route in top-k order.
+    valid_groups = (routes_per_group > 1) & (primary_raw // NvS == dup_rank)
     duplicate_counts = routes_per_group[valid_groups] - 1
     group_count = int(duplicate_counts.numel())
     loff_count = int(duplicate_counts.sum().item())
-    if group_count > NvS or loff_count > NvS:
+    loff_capacity = NvS * ranks_per_domain
+    if group_count > NvS or loff_count > loff_capacity:
         raise ValueError(
-            "source-dup reference exceeds NvS capacity: "
-            f"groups={group_count}, loffs={loff_count}, NvS={NvS}"
+            "source-dup reference exceeds capacity: "
+            f"groups={group_count}/{NvS}, loffs={loff_count}/{loff_capacity}"
         )
 
     dup_groups = torch.zeros((NvS, 3), dtype=torch.int64)
-    dup_loffs = torch.zeros(NvS, dtype=torch.int64)
+    dup_loffs = torch.zeros(loff_capacity, dtype=torch.int64)
     dup_counts = torch.tensor((group_count, loff_count), dtype=torch.int64)
+    server_dedup = ranks_per_domain > 1
+    if server_dedup:
+        groups_per_source = valid_groups.sum(dim=1)
+        source_prefixes = groups_per_source.cumsum(dim=0) - groups_per_source
+        dup_counts = torch.cat((dup_counts, source_prefixes))
     if group_count > 0:
-        primary_indices = local_mask.to(torch.int64).argmax(dim=2)
-        primary_loffs = loffs.gather(2, primary_indices.unsqueeze(2)).squeeze(2)
         loff_starts = duplicate_counts.cumsum(dim=0) - duplicate_counts
 
-        dup_groups[:group_count, 0] = primary_loffs[valid_groups]
+        dup_groups[:group_count, 0] = primary_raw[valid_groups] % NvS
         dup_groups[:group_count, 1] = loff_starts
         dup_groups[:group_count, 2] = duplicate_counts
-        duplicate_mask = local_mask & (local_route_ordinals > 1)
-        dup_loffs[:loff_count] = loffs[duplicate_mask]
+        duplicate_mask = (
+            valid_groups.unsqueeze(2) & domain_mask & (domain_mask.cumsum(dim=2) > 1)
+        )
+        duplicate_raw = raw_dst_by_route[duplicate_mask]
+        dup_loffs[:loff_count] = duplicate_raw if server_dedup else duplicate_raw % NvS
 
     return (
         dup_groups.to(torch.int32),
@@ -409,6 +422,8 @@ def planning_reference(
     num_prefetch_slots: int,
     NvS: int,
     dup_rank: int,
+    *,
+    dedup_mode: str = "rank",
 ) -> PlanningReference:
     topk = topk.detach().cpu().to(torch.int64).contiguous()
     if topk.ndim != 3:
@@ -425,6 +440,13 @@ def planning_reference(
         raise ValueError("current Ascend planning kernel requires B == E / R")
     if NvS < route_count:
         raise ValueError("NvS must be at least S * K")
+    if dedup_mode not in ("rank", "server"):
+        raise ValueError(f"unsupported dedup mode: {dedup_mode!r}")
+    ranks_per_domain = RANKS_PER_SERVER if dedup_mode == "server" else 1
+    if world_size % ranks_per_domain != 0:
+        raise ValueError("server dedup requires complete eight-rank servers")
+    if dedup_mode == "server" and NvS != route_count:
+        raise ValueError("server dedup requires NvS == S * K")
 
     tpe = tokens_per_expert_from_topk(topk.to(torch.int32), num_experts).to(torch.int64)
     tpe_cumsum = tpe.cumsum(dim=0)
@@ -526,6 +548,7 @@ def planning_reference(
         alloc_cumsum,
         expert_offsets,
         NvS,
+        ranks_per_domain=ranks_per_domain,
     )
     raw_dst = raw_dst_3d.reshape(world_size, route_count)
 
@@ -533,6 +556,7 @@ def planning_reference(
         raw_dst_3d,
         NvS,
         dup_rank,
+        ranks_per_domain=ranks_per_domain,
     )
 
     return PlanningReference(

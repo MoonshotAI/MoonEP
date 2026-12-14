@@ -149,6 +149,26 @@ BUILD=1 bash npu_patch/scripts/run_test.sh --soc_type Ascend910_93
 （`ShmemRuntime.init_with_buffer`），多机走 ip_port/DEFAULT bootstrap（见
 「多机运行（buffer-backed + ip_port bootstrap）」）。
 
+### URMA server dispatch 边界回归（Ascend950）
+
+Server dispatch 支持 8 ranks，或 16 的整数倍且不超过 512；此限制不改变
+rank dedup 或仅运行 planning/combine 的路径。每个源到目标 rank 的 router weight
+inbox 仍固定为 256 KiB（每轮最多 32,760 条）；更大的输入在设备端分轮复用同一 inbox，
+不需要 host 同步回读。
+
+加载 CANN 环境、用当前分支重编 host 和 kernel 后，在仓库根目录运行：
+
+```bash
+# 不分配 NPU 或启动进程组；需要安装该分支的 NPU 扩展
+python -m pytest -q test_npu/buffer_test/test_server_dispatch_rank_limits.py
+# 单台 Ascend950、8 张可见 NPU；独立启动进程，避免复用 SHMEM heap
+torchrun --standalone --nproc-per-node=8 -m pytest -s -x test_npu/urma/test_dispatch_weight_agg_overflow.py
+```
+
+EP8 用例验证同一 Buffer 下的 32,760 / 32,761 条 peer 路由均逐槽正确（包括缓存计划、
+异步和权重零拷贝），并覆盖 16K token / TopK16 时每个 peer 都有 32,768 条的场景。
+普通和 profile native 入口仍应拒绝 1024 ranks。
+
 ## Python API
 
 `moonep` 顶层已按后端替换，统一
@@ -293,6 +313,19 @@ ShmemRuntime.init_with_buffer(group=dist.group.WORLD, enable_udma=False, qp_coun
 `buffer.dispatch(...)` / `buffer.prefetch_weight(...)` / `buffer.combine(...)` /
 `buffer.reduce_grad(...)`。端到端参考：`test_npu/mte/test_e2e.py`（ubmem）与
 `test_npu/urma/test_e2e_urma.py`（urma）。
+
+### URMA server dedup
+
+Pass `dedup_mode="server"` together with `use_udma=True` when constructing
+a Buffer on Ascend950. Server dedup groups eight consecutive ranks and
+uses two UDMA QPs per peer. Planning builds the server Combine execution plan
+alongside routing. Call `Buffer.prepare_combine_plan(plan)` collectively before
+using a manually constructed server plan for Combine.
+
+```bash
+bash npu_patch/scripts/run_test.sh --use_urma --dedup-mode server
+bash npu_patch/benchmarks/run_bench.sh bench_comm.py "--engine urma --dedup-mode server --prod"
+```
 
 ### 框架层要创建的对象：Full Weight / Full Grad / Reduce Buffer
 
