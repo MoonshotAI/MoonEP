@@ -87,6 +87,7 @@ OP_WS_BYTES_DEFAULT = 16 * 1024 * 1024
 
 def planning_symmetric_workspace_nbytes(
     E: int, NvS: int, R: int, *, server_dedup: bool = False,
+    ranks_per_server: int = RANKS_PER_SERVER,
 ) -> int:
     """Bytes of Planning's per-rank symmetric communication workspace.
 
@@ -105,7 +106,9 @@ def planning_symmetric_workspace_nbytes(
     dup_payload_done_off = dup_rank_counts_off + 2 * R * align_elems
     dup_groups_off = dup_payload_done_off + align_up(R)
     dup_loffs_off = dup_groups_off + align_up(NvS * 3)
-    dup_capacity = RANKS_PER_SERVER * NvS if server_dedup else NvS
+    if server_dedup and ranks_per_server not in (8, 16):
+        raise ValueError('supported server domains are 8 (A5) and 16 (A3 MTE server dedup)')
+    dup_capacity = ranks_per_server * NvS if server_dedup else NvS
     required_ints = dup_loffs_off + align_up(dup_capacity)
     assert required_ints <= 2**31 - 1, "planning symmetric workspace exceeds int32 device offsets"
     return required_ints * 4

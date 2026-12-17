@@ -25,6 +25,7 @@
 //   These pipe events do not replace cross-core or cross-rank synchronization;
 //   the orchestration code owns SyncAll and the SHMEM inbox/barrier protocol.
 
+#include <type_traits>
 #include "planning_common.h"
 
 using namespace AscendC;
@@ -47,7 +48,8 @@ __aicore__ inline void PackSourceDupByDestA2(
     __ubuf__ int32_t* packed_groups,
     __ubuf__ int32_t* packed_loffs,
     int32_t group_count,
-    int32_t loff_count);
+    int32_t loff_count,
+    int32_t rank_count);
 
 __aicore__ inline void AdjustSourceDupGroupLoffsA2(
     __ubuf__ int32_t* groups,
@@ -65,7 +67,8 @@ __aicore__ inline void PackSourceDupCountSlotsA2(
 __aicore__ inline void BuildSourceDupDestinationPrefixesA2(
     __ubuf__ int32_t* count_slots,
     __ubuf__ int32_t* totals,
-    int32_t rank_count);
+    int32_t rank_count,
+    int32_t server_dedup);
 
 __aicore__ inline void BuildSourceDupCorePrefixesA2(
     __ubuf__ int32_t* core_counts,
@@ -232,8 +235,26 @@ __aicore__ inline void WaitForSourceDupPayloadDoneFlags(
     }
 }
 
+template <bool ServerDedup>
+struct SourceDupConfigAicore : SourceDupConfig {
+    static constexpr bool server_dedup = ServerDedup;
+};
+
+__aicore__ inline void DedupRouteTileA2(
+    __ubuf__ int32_t* dst,
+    __ubuf__ int32_t* compact_groups,
+    __ubuf__ int32_t* compact_loffs,
+    __ubuf__ int32_t* tile_counts,
+    int32_t tile_tokens,
+    int32_t topk,
+    int32_t max_tokens_per_rank,
+    int32_t token_base,
+    int32_t& group_count,
+    int32_t& loff_count);
+
+template <bool ServerDedup>
 __aicore__ inline void PublishSourceDupCounts(
-    const SourceDupConfig& config,
+    const SourceDupConfigAicore<ServerDedup>& config,
     PlanningResource& resource,
     __gm__ int32_t* shmem_base,
     AscendC::GlobalTensor<int32_t>& dup_workspace_gm,
@@ -295,8 +316,9 @@ __aicore__ inline void PublishSourceDupCounts(
     AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
 }
 
+template <bool ServerDedup>
 __aicore__ inline void BuildSourceDupDestinationPrefixes(
-    const SourceDupConfig& config,
+    const SourceDupConfigAicore<ServerDedup>& config,
     PlanningResource& resource,
     AscendC::GlobalTensor<int32_t>& local_shmem_gm,
     AscendC::GlobalTensor<int32_t>& dup_key_workspace_gm,
@@ -320,7 +342,8 @@ __aicore__ inline void BuildSourceDupDestinationPrefixes(
     BuildSourceDupDestinationPrefixesA2(
         (__ubuf__ int32_t*)count_slots_ub.GetPhyAddr(),
         (__ubuf__ int32_t*)totals_ub.GetPhyAddr(),
-        config.rank_count);
+        config.rank_count,
+        config.server_dedup);
     AscendC::PipeBarrier<PIPE_ALL>();
     AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
     AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
@@ -336,7 +359,8 @@ __aicore__ inline void BuildSourceDupDestinationPrefixes(
         prefix_copy_params);
     AscendC::DataCopyExtParams total_copy_params(
         1,
-        static_cast<uint32_t>(2 * kInt32Bytes),
+        static_cast<uint32_t>(
+            (config.server_dedup ? config.rank_count + 2 : 2) * kInt32Bytes),
         0,
         0,
         0);
@@ -345,9 +369,9 @@ __aicore__ inline void BuildSourceDupDestinationPrefixes(
     AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
 }
 
-
+template <bool ServerDedup>
 __aicore__ inline void BuildSourceDupCorePrefixes(
-    const SourceDupConfig& config,
+    const SourceDupConfigAicore<ServerDedup>& config,
     PlanningResource& resource,
     AscendC::GlobalTensor<int32_t>& local_shmem_gm,
     AscendC::GlobalTensor<int32_t>& dup_workspace_gm,
@@ -407,9 +431,9 @@ __aicore__ inline void BuildSourceDupCorePrefixes(
     AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
 }
 
-
+template <bool ServerDedup>
 __aicore__ inline void ProcessSourceDupTile(
-    const SourceDupConfig& config,
+    const SourceDupConfigAicore<ServerDedup>& config,
     const SourceDupPartition& partition,
     const SourceDupUbLayout& ub_layout,
     const SourceDupWorkspaceLayout& workspace_layout,
@@ -463,31 +487,42 @@ __aicore__ inline void ProcessSourceDupTile(
     AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
     int32_t raw_group_count = 0;
     int32_t raw_loff_count = 0;
-    if (config.topk >= 8 && config.topk <= 32) {
-        DedupRouteTileMaskA2(
-            (__ubuf__ int32_t*)dst_ub.GetPhyAddr(),
-            (__ubuf__ int32_t*)group_send_ub.GetPhyAddr(),
-            (__ubuf__ int32_t*)compact_loff_ub.GetPhyAddr(),
-            (__ubuf__ int32_t*)tile_count_ub.GetPhyAddr(),
-            (__ubuf__ int32_t*)meta_ub.GetPhyAddr(),
-            (__ubuf__ int32_t*)raw_group_ub.GetPhyAddr(),
-            tile_tokens, config.topk, config.rank_count,
-            config.max_tokens_per_rank, raw_group_count, raw_loff_count);
-    } else {
-        // Small K avoids bucket setup; K > 32 exceeds the bit-mask width.
+    if constexpr (ServerDedup) {
         DedupRouteTileA2(
             (__ubuf__ int32_t*)dst_ub.GetPhyAddr(),
             (__ubuf__ int32_t*)group_send_ub.GetPhyAddr(),
             (__ubuf__ int32_t*)compact_loff_ub.GetPhyAddr(),
             (__ubuf__ int32_t*)tile_count_ub.GetPhyAddr(),
-            tile_tokens,
-            config.topk,
-            config.max_tokens_per_rank,
-            raw_group_count,
-            raw_loff_count);
-    }
-    AscendC::PipeBarrier<PIPE_ALL>();
+            tile_tokens, config.topk, config.max_tokens_per_rank,
+            token_base, raw_group_count, raw_loff_count);
+        AscendC::PipeBarrier<PIPE_ALL>();
+    } else {
+        if (config.topk >= 8 && config.topk <= 32) {
+            DedupRouteTileMaskA2(
+                (__ubuf__ int32_t*)dst_ub.GetPhyAddr(),
+                (__ubuf__ int32_t*)group_send_ub.GetPhyAddr(),
+                (__ubuf__ int32_t*)compact_loff_ub.GetPhyAddr(),
+                (__ubuf__ int32_t*)tile_count_ub.GetPhyAddr(),
+                (__ubuf__ int32_t*)meta_ub.GetPhyAddr(),
+                (__ubuf__ int32_t*)raw_group_ub.GetPhyAddr(),
+                tile_tokens, config.topk, config.rank_count,
+                config.max_tokens_per_rank, raw_group_count, raw_loff_count);
+        } else {
+            // Small K avoids bucket setup; K > 32 exceeds the bit-mask width.
+            DedupRouteTileA2(
+                (__ubuf__ int32_t*)dst_ub.GetPhyAddr(),
+                (__ubuf__ int32_t*)group_send_ub.GetPhyAddr(),
+                (__ubuf__ int32_t*)compact_loff_ub.GetPhyAddr(),
+                (__ubuf__ int32_t*)tile_count_ub.GetPhyAddr(),
+                tile_tokens,
+                config.topk,
+                config.max_tokens_per_rank,
+                raw_group_count,
+                raw_loff_count);
+        }
+        AscendC::PipeBarrier<PIPE_ALL>();
 
+    }
     const bool tile_has_duplicates = raw_group_count > 0;
     if (tile_has_duplicates) {
         AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
@@ -529,7 +564,7 @@ __aicore__ inline void ProcessSourceDupTile(
             (__ubuf__ int32_t*)raw_group_ub.GetPhyAddr(),
             (__ubuf__ int32_t*)raw_loff_ub.GetPhyAddr(),
             raw_group_count,
-            raw_loff_count);
+            raw_loff_count, config.rank_count);
         AscendC::PipeBarrier<PIPE_ALL>();
     }
     for (int32_t i = 0; i < config.rank_count * 2; ++i) {
@@ -590,9 +625,9 @@ __aicore__ inline void ProcessSourceDupTile(
     AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
 }
 
-
+template <bool ServerDedup>
 __aicore__ inline void PublishSourceDupPayloads(
-    const SourceDupConfig& config,
+    const SourceDupConfigAicore<ServerDedup>& config,
     const SourceDupPartition& partition,
     const SourceDupUbLayout& ub_layout,
     const SourceDupWorkspaceLayout& workspace_layout,
@@ -804,8 +839,9 @@ __aicore__ inline void PublishSourceDupPayloads(
 
 // Keep the source-duplicate exchange explicit in this architecture block.
 // Its phase order follows the Planning protocol for the selected backend.
+template <bool ServerDedup>
 struct SourceDupStageArgs {
-    SourceDupConfig config;
+    SourceDupConfigAicore<ServerDedup> config;
     int32_t count_inbox_offset;
     int32_t prefix_inbox_offset;
     int32_t payload_done_flag_offset;
@@ -827,8 +863,9 @@ struct SourceDupStageArgs {
 // This helper starts with a DDR fence and, for uneven token partitions, joins
 // dst producers with SyncAll before repartitioned readers consume dst. Later
 // count/prefix/payload phases own their grid barriers and inbox waits below.
+template <bool ServerDedup>
 __aicore__ inline void RunSourceDupStages(
-    const SourceDupStageArgs& args) {
+    const SourceDupStageArgs<ServerDedup>& args) {
     auto& resource = *args.resource;
     auto& dst_gm = *args.dst_gm;
     auto& dup_workspace_gm = *args.dup_workspace_gm;
@@ -1347,13 +1384,17 @@ __aicore__ inline void PackSourceDupByDestA2(
     __ubuf__ int32_t* packed_groups,
     __ubuf__ int32_t* packed_loffs,
     int32_t group_count,
-    int32_t loff_count) {
+    int32_t loff_count,
+    int32_t rank_count) {
     // meta[0]/meta[3] retain aligned bucket starts; meta[1]/meta[4] were
     // initialized to those starts by the caller and now serve as write cursors.
     // Stable scatter visits each group once, rather than once per rank.
     for (int32_t group = 0; group < group_count; ++group) {
         const int32_t compact_pos = group * 3;
         const int32_t dest = compact_groups[compact_pos];
+        if (dest < 0 || dest >= rank_count) {
+            continue;
+        }
         const int32_t meta_pos = dest * 5;
         const int32_t raw_loff_start = compact_groups[compact_pos + 2];
         const int32_t next_raw_loff_start = group + 1 < group_count
@@ -1419,7 +1460,8 @@ __aicore__ inline void PackSourceDupCountSlotsA2(
 __aicore__ inline void BuildSourceDupDestinationPrefixesA2(
     __ubuf__ int32_t* count_slots,
     __ubuf__ int32_t* totals,
-    int32_t rank_count) {
+    int32_t rank_count,
+    int32_t server_dedup) {
     for (int32_t lane = 0; lane < 2; ++lane) {
         int32_t prefix = 0;
         for (int32_t source_rank = 0;
@@ -1429,6 +1471,9 @@ __aicore__ inline void BuildSourceDupDestinationPrefixesA2(
                 source_rank * kSourceDupInboxSlotElems + lane;
             const int32_t count = count_slots[offset];
             count_slots[offset] = prefix;
+            if (server_dedup && lane == 0) {
+                totals[2 + source_rank] = prefix;
+            }
             prefix += count;
         }
         totals[lane] = prefix;
@@ -1617,9 +1662,245 @@ __aicore__ inline void BuildDstTileFromGmA2Oversized(
     }
 }
 
+// The caller has joined local z producers and executes this on core 0 only.
+__aicore__ inline void BuildMigrationMatrixA2(
+    PlanningResource& resource,
+    AscendC::GlobalTensor<int32_t>& balance_gm,
+    AscendC::GlobalTensor<int32_t>& z_gm,
+    AscendC::LocalTensor<int32_t>& migration_matrix_scratch_ub,
+    int32_t R,
+    int32_t scratch_offset_bytes) {
+    // The previous work_ub users have completed and synchronized here, so
+    // the balance planner can reuse UB from offset 0 with a semantic name.
+    AscendC::LocalTensor<int32_t> balance_ub =
+        resource.ubBuf.template GetBufferByByte<int32_t>(0);
+    // The R*R migration matrix can exceed UB at large EP sizes. Keep it
+    // resident only when the full byte extent fits; otherwise update one
+    // aligned GM block at a time using this same scratch buffer.
+    const bool cache_migration_matrix = static_cast<int64_t>(scratch_offset_bytes) +
+        static_cast<int64_t>(R) * R * kInt32Bytes <= kPlanningUbSizeBytes;
+    if (cache_migration_matrix) {
+        AscendC::DataCopyPadExtParams<int32_t> pad{false, 0, 0, 0};
+        for (int32_t pos = 0; pos < R * R; pos += kFillTileElems) {
+            const int32_t len = IntMin(kFillTileElems, R * R - pos);
+            AscendC::DataCopyExtParams cp(1, len * kInt32Bytes, 0, 0, 0);
+            AscendC::DataCopyPad(migration_matrix_scratch_ub[pos], z_gm[pos], cp, pad);
+        }
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+    }
+    {
+        AscendC::DataCopyExtParams copy_params(
+            1,
+            static_cast<uint32_t>(R * kInt32Bytes),
+            0,
+            0,
+            0);
+        AscendC::DataCopyPadExtParams<int32_t> pad_params{false, 0, 0, 0};
+        AscendC::DataCopyPad(balance_ub, balance_gm[0], copy_params, pad_params);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+    }
+
+    for (int32_t iter = 0; iter < R * R; ++iter) {
+        int32_t surplus_rank = 0;
+        int32_t deficit_rank = 0;
+        int32_t max_balance = balance_ub.GetValue(0);
+        int32_t min_balance = balance_ub.GetValue(0);
+        for (int32_t r = 1; r < R; ++r) {
+            int32_t v = balance_ub.GetValue(r);
+            if (v > max_balance) {
+                max_balance = v;
+                surplus_rank = r;
+            }
+            if (v < min_balance) {
+                min_balance = v;
+                deficit_rank = r;
+            }
+        }
+        if (max_balance <= 0 || min_balance >= 0) {
+            break;
+        }
+        int32_t move_tokens = -min_balance;
+        const int32_t z_index = surplus_rank * R + deficit_rank;
+        if (cache_migration_matrix) {
+            migration_matrix_scratch_ub.SetValue(z_index, move_tokens);
+        } else {
+            // Other cores finished zero-filling z before entering this
+            // core-0 stage. Preserve neighboring entries in the GM block.
+            const int32_t block_begin = (z_index / 8) * 8;
+            const int32_t block_elems = IntMin(8, R * R - block_begin);
+            AscendC::DataCopyExtParams block_copy(
+                1, block_elems * kInt32Bytes, 0, 0, 0);
+            AscendC::DataCopyPadExtParams<int32_t> pad{false, 0, 0, 0};
+            AscendC::DataCopyPad(migration_matrix_scratch_ub, z_gm[block_begin], block_copy, pad);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+            migration_matrix_scratch_ub.SetValue(z_index - block_begin, move_tokens);
+            AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+            AscendC::DataCopyPad(z_gm[block_begin], migration_matrix_scratch_ub, block_copy);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+        }
+        balance_ub.SetValue(surplus_rank, max_balance - move_tokens);
+        balance_ub.SetValue(deficit_rank, 0);
+    }
+    if (cache_migration_matrix) {
+        AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+        for (int32_t pos = 0; pos < R * R; pos += kFillTileElems) {
+            const int32_t len = IntMin(kFillTileElems, R * R - pos);
+            AscendC::DataCopyExtParams cp(1, len * kInt32Bytes, 0, 0, 0);
+            AscendC::DataCopyPad(z_gm[pos], migration_matrix_scratch_ub[pos], cp);
+        }
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+    }
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
 }
 
-extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void planning_kernel(
+__aicore__ inline void DedupRouteTileA2(
+    __ubuf__ int32_t* dst,
+    __ubuf__ int32_t* compact_groups,
+    __ubuf__ int32_t* compact_loffs,
+    __ubuf__ int32_t* tile_counts,
+    int32_t tile_tokens,
+    int32_t topk,
+    int32_t max_tokens_per_rank,
+    int32_t token_base,
+    int32_t& group_count,
+    int32_t& loff_count) {
+    constexpr int32_t kMaxServerTopk = 32;
+    constexpr int32_t rps = ascend_moonep::kServerRanksPerDomain;
+    const uint32_t nvs_u = static_cast<uint32_t>(max_tokens_per_rank);
+    const bool nvs_pow2 = (nvs_u != 0U) && ((nvs_u & (nvs_u - 1U)) == 0U);
+    uint32_t nvs_shift = 0U;
+    if (nvs_pow2) {
+        uint32_t tmp = nvs_u;
+        while (tmp > 1U) {
+            tmp >>= 1;
+            ++nvs_shift;
+        }
+    }
+    const uint32_t rps_u = static_cast<uint32_t>(rps);
+    const bool rps_pow2 = (rps_u != 0U) && ((rps_u & (rps_u - 1U)) == 0U);
+    const uint32_t rps_mask = rps_u - 1U;
+
+    // Emit compact groups in token order. Offsets are relative to the tile.
+    group_count = 0;
+    loff_count = 0;
+    for (int32_t token = 0; token < tile_tokens; ++token) {
+        const int32_t route_base = token * topk;
+        uint32_t handled_mask = 0U;
+        const uint32_t rot = rps_pow2
+            ? (static_cast<uint32_t>(token_base + token) & rps_mask)
+            : (static_cast<uint32_t>(token_base + token) % rps_u);
+        int32_t dom_k[kMaxServerTopk];
+        int32_t dom_rank[kMaxServerTopk];
+
+        for (int32_t kidx = 0; kidx < topk; ++kidx) {
+            if ((handled_mask & (1U << static_cast<uint32_t>(kidx))) != 0U) {
+                continue;
+            }
+            const int32_t raw = dst[route_base + kidx];
+            if (raw < 0) {
+                continue;
+            }
+            const int32_t dest = nvs_pow2
+                ? static_cast<int32_t>(static_cast<uint32_t>(raw) >> nvs_shift)
+                : (raw / max_tokens_per_rank);
+            const int32_t server_rank_base = rps_pow2
+                ? static_cast<int32_t>(static_cast<uint32_t>(dest) & (~rps_mask))
+                : ((dest / rps) * rps);
+            const int32_t domain_begin = nvs_pow2
+                ? static_cast<int32_t>(static_cast<uint32_t>(server_rank_base) << nvs_shift)
+                : (server_rank_base * max_tokens_per_rank);
+            const int32_t domain_end = domain_begin + (nvs_pow2
+                ? static_cast<int32_t>(rps_u << nvs_shift)
+                : (rps * max_tokens_per_rank));
+
+            int32_t dom_n = 0;
+            dom_k[dom_n] = kidx;
+            dom_rank[dom_n] = dest;
+            ++dom_n;
+            uint8_t mult_cnt[rps];
+            for (int32_t m = 0; m < rps; ++m) {
+                mult_cnt[m] = 0U;
+            }
+            mult_cnt[dest - server_rank_base] = 1U;
+
+            for (int32_t j = kidx + 1; j < topk; ++j) {
+                if ((handled_mask & (1U << static_cast<uint32_t>(j))) != 0U) {
+                    continue;
+                }
+                const int32_t j_raw = dst[route_base + j];
+                if (j_raw < domain_begin || j_raw >= domain_end) {
+                    continue;
+                }
+                const int32_t j_dest = nvs_pow2
+                    ? static_cast<int32_t>(static_cast<uint32_t>(j_raw) >> nvs_shift)
+                    : (j_raw / max_tokens_per_rank);
+                dom_k[dom_n] = j;
+                dom_rank[dom_n] = j_dest;
+                ++mult_cnt[j_dest - server_rank_base];
+                ++dom_n;
+            }
+
+            if (dom_n == 1) {
+                handled_mask |= (1U << static_cast<uint32_t>(kidx));
+                continue;
+            }
+
+            int32_t best_pos = 0;
+            int32_t best_mult = -1;
+            uint32_t best_tie = 0xFFFFFFFFU;
+            for (int32_t a = 0; a < dom_n; ++a) {
+                const uint32_t local_r = static_cast<uint32_t>(dom_rank[a] - server_rank_base);
+                const int32_t mult = static_cast<int32_t>(mult_cnt[local_r]);
+                const uint32_t tie = (local_r - rot) & rps_mask;
+                if (mult > best_mult || (mult == best_mult && tie < best_tie)) {
+                    best_mult = mult;
+                    best_tie = tie;
+                    best_pos = a;
+                }
+            }
+
+            const int32_t best_kidx = dom_k[best_pos];
+            const int32_t best_raw = dst[route_base + best_kidx];
+            const int32_t best_dest = dom_rank[best_pos];
+            const int32_t group_loff_start = loff_count;
+            int32_t duplicate_count = 0;
+
+            for (int32_t a = 0; a < dom_n; ++a) {
+                const int32_t j = dom_k[a];
+                handled_mask |= (1U << static_cast<uint32_t>(j));
+                if (a == best_pos) {
+                    continue;
+                }
+                const int32_t j_raw = dst[route_base + j];
+                compact_loffs[loff_count] = j_raw;
+                ++loff_count;
+                ++duplicate_count;
+                dst[route_base + j] = -j_raw - 1;
+            }
+
+            const int32_t group_pos = group_count * 3;
+            compact_groups[group_pos] = best_dest;
+            compact_groups[group_pos + 1] = best_raw - best_dest * max_tokens_per_rank;
+            compact_groups[group_pos + 2] = group_loff_start;
+            tile_counts[best_dest * 2] += 1;
+            tile_counts[best_dest * 2 + 1] += duplicate_count;
+            ++group_count;
+        }
+    }
+}
+
+} // namespace
+
+template <bool ServerDedup>
+[[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void planning_kernel(
     GM_ADDR topk_idx,
     GM_ADDR symmetric_buffer,
     GM_ADDR dst,
@@ -2007,95 +2288,8 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void planning_ker
     // UB: balance starts at 0; migration scratch starts after the two gather
     // tiles. It holds either all R*R entries or one aligned GM update block.
     if (core_idx == 0) {
-        // The previous work_ub users have completed and synchronized here, so
-        // the balance planner can reuse UB from offset 0 with a semantic name.
-        AscendC::LocalTensor<int32_t> balance_ub =
-            resource.ubBuf.template GetBufferByByte<int32_t>(0);
-        // The R*R migration matrix can exceed UB at large EP sizes. Keep it
-        // resident only when the full byte extent fits; otherwise update one
-        // aligned GM block at a time using this same scratch buffer.
-        const bool cache_migration_matrix = static_cast<int64_t>(kMigrationMatrixScratchOffsetBytes) +
-            static_cast<int64_t>(R) * R * kInt32Bytes <= kPlanningUbSizeBytes;
-        if (cache_migration_matrix) {
-            AscendC::DataCopyPadExtParams<int32_t> pad{false, 0, 0, 0};
-            for (int32_t pos = 0; pos < R * R; pos += kFillTileElems) {
-                const int32_t len = IntMin(kFillTileElems, R * R - pos);
-                AscendC::DataCopyExtParams cp(1, len * kInt32Bytes, 0, 0, 0);
-                AscendC::DataCopyPad(migration_matrix_scratch_ub[pos], z_gm[pos], cp, pad);
-            }
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
-        }
-        {
-            AscendC::DataCopyExtParams copy_params(
-                1,
-                static_cast<uint32_t>(R * kInt32Bytes),
-                0,
-                0,
-                0);
-            AscendC::DataCopyPadExtParams<int32_t> pad_params{false, 0, 0, 0};
-            AscendC::DataCopyPad(balance_ub, balance_gm[0], copy_params, pad_params);
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
-        }
-
-        for (int32_t iter = 0; iter < R * R; ++iter) {
-            int32_t surplus_rank = 0;
-            int32_t deficit_rank = 0;
-            int32_t max_balance = balance_ub.GetValue(0);
-            int32_t min_balance = balance_ub.GetValue(0);
-            for (int32_t r = 1; r < R; ++r) {
-                int32_t v = balance_ub.GetValue(r);
-                if (v > max_balance) {
-                    max_balance = v;
-                    surplus_rank = r;
-                }
-                if (v < min_balance) {
-                    min_balance = v;
-                    deficit_rank = r;
-                }
-            }
-            if (max_balance <= 0 || min_balance >= 0) {
-                break;
-            }
-            int32_t move_tokens = -min_balance;
-            const int32_t z_index = surplus_rank * R + deficit_rank;
-            if (cache_migration_matrix) {
-                migration_matrix_scratch_ub.SetValue(z_index, move_tokens);
-            } else {
-                // Other cores finished zero-filling z before entering this
-                // core-0 stage. Preserve neighboring entries in the GM block.
-                const int32_t block_begin = (z_index / 8) * 8;
-                const int32_t block_elems = IntMin(8, R * R - block_begin);
-                AscendC::DataCopyExtParams block_copy(
-                    1, block_elems * kInt32Bytes, 0, 0, 0);
-                AscendC::DataCopyPadExtParams<int32_t> pad{false, 0, 0, 0};
-                AscendC::DataCopyPad(migration_matrix_scratch_ub, z_gm[block_begin], block_copy, pad);
-                AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
-                migration_matrix_scratch_ub.SetValue(z_index - block_begin, move_tokens);
-                AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
-                AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
-                AscendC::DataCopyPad(z_gm[block_begin], migration_matrix_scratch_ub, block_copy);
-                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
-                AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
-            }
-            balance_ub.SetValue(surplus_rank, max_balance - move_tokens);
-            balance_ub.SetValue(deficit_rank, 0);
-        }
-        if (cache_migration_matrix) {
-            AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
-            AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
-            for (int32_t pos = 0; pos < R * R; pos += kFillTileElems) {
-                const int32_t len = IntMin(kFillTileElems, R * R - pos);
-                AscendC::DataCopyExtParams cp(1, len * kInt32Bytes, 0, 0, 0);
-                AscendC::DataCopyPad(z_gm[pos], migration_matrix_scratch_ub[pos], cp);
-            }
-            AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
-        }
-        AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+        BuildMigrationMatrixA2(resource, balance_gm, z_gm,
+            migration_matrix_scratch_ub, R, kMigrationMatrixScratchOffsetBytes);
     }
     AscendC::SyncAll<true>();
 
@@ -3002,16 +3196,9 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void planning_ker
     // Source-dup immediately reads back dst through MTE2. Keep the complete
     // exchange in this architecture block so its synchronization order stays
     // explicit and local to the selected backend.
-    const SourceDupStageArgs source_dup_args{
-        SourceDupConfig{
-            rank,
-            R,
-            S,
-            K,
-            NvS,
-            core_idx,
-            core_num,
-            source_dup_tokens_per_tile},
+    const SourceDupStageArgs<ServerDedup> source_dup_args{
+        SourceDupConfigAicore<ServerDedup>{
+            {rank, R, S, K, NvS, core_idx, core_num, source_dup_tokens_per_tile}},
         dup_count_inbox_off,
         dup_prefix_inbox_off,
         dup_payload_done_flag_off,
@@ -3053,25 +3240,34 @@ extern "C" ASCEND_MOONEP_EXPORT void planning_kernel_do(
     uint8_t* tiling_host,
     uint64_t ffts_addr) {
     auto* td = reinterpret_cast<ascend_moonep::PlanningTilingData*>(tiling_host);
-    planning_kernel<<<td->block_dim, nullptr, stream>>>(
-        topk_idx,
-        symmetric_buffer,
-        dst,
-        cu_seqlens,
-        experts_to_copy,
-        dup_groups,
-        dup_loffs,
-        dup_counts,
-        tpe_all,
-        tpe_prefix,
-        balance,
-        z_tensor,
-        alloc_tensor,
-        alloc_cumsum,
-        expert_offsets,
-        core_expert_counts,
-        dup_workspace,
-        dup_key_workspace,
-        *td,
-        ffts_addr);
+    const auto launch = [&](auto server) {
+        planning_kernel<decltype(server)::value><<<td->block_dim, nullptr, stream>>>(
+            topk_idx,
+            symmetric_buffer,
+            dst,
+            cu_seqlens,
+            experts_to_copy,
+            dup_groups,
+            dup_loffs,
+            dup_counts,
+            tpe_all,
+            tpe_prefix,
+            balance,
+            z_tensor,
+            alloc_tensor,
+            alloc_cumsum,
+            expert_offsets,
+            core_expert_counts,
+            dup_workspace,
+            dup_key_workspace,
+            *td,
+            ffts_addr);
+    };
+#if defined(ASCEND_MOONEP_ARCH_A3)
+    if (td->server_dedup != 0) {
+        launch(std::true_type{});
+        return;
+    }
+#endif
+    launch(std::false_type{});
 }

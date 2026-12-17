@@ -109,20 +109,24 @@ def _op_ws_bytes_from_env(default: int = OP_WS_BYTES_DEFAULT) -> int:
 
 def _validate_dedup_config(
     dedup_mode: str,
-    ranks_per_server: int,
+    ranks_per_server: int | None,
     R: int,
     udma_supported: bool,
-) -> None:
+    a3_server_available: bool = False,
+) -> int:
     """Validate the Buffer-level dedup domain.
 
     The dedup domain is fixed once, at Buffer construction. Rank-level dedup is
     the default and reproduces the local code path; server-level dedup groups
-    ``ranks_per_server`` consecutive ranks (8, the compiled kernel ABI) into one
-    board. Per-op UDMA requirements are intentionally *not* checked here: a
+    ``ranks_per_server`` consecutive ranks (A5: 8, A3 MTE server dedup: 16) into one
+    domain. Per-op UDMA requirements are intentionally *not* checked here: a
     server plan can be used by Combine-only workloads (``use_udma=False`` with
     ``combine_use_udma=True``), and dispatch/combine validate their own engine
     at the call site.
     """
+    expected = 16 if a3_server_available and dedup_mode == "server" else RANKS_PER_SERVER
+    if ranks_per_server is None:
+        ranks_per_server = expected
     if dedup_mode not in ("rank", "server"):
         raise ValueError(
             f"dedup_mode must be 'rank' or 'server', got {dedup_mode!r}")
@@ -134,21 +138,36 @@ def _validate_dedup_config(
         raise ValueError(
             f"ranks_per_server must be positive, got {ranks_per_server}")
     if dedup_mode != "server":
-        return
-    if ranks_per_server != RANKS_PER_SERVER:
+        return ranks_per_server
+    if ranks_per_server != expected:
         raise NotImplementedError(
             "server dedup kernels are compiled for "
-            f"{RANKS_PER_SERVER} ranks/server; got ranks_per_server="
-            f"{ranks_per_server}. Changing this requires the kernel ABI to "
-            "carry the server size (tiling), which is out of scope here.")
+            f"{expected} ranks/server; got ranks_per_server="
+            f"{ranks_per_server} for this build.")
     if R <= 0 or R % ranks_per_server != 0:
         raise ValueError(
             f"server dedup requires num_ep_ranks divisible by "
             f"{ranks_per_server}, got {R}")
-    if not udma_supported:
+    if not udma_supported and not a3_server_available:
         raise RuntimeError(
-            "server dedup requires the UDMA (Ascend 950) backend; this device "
-            "does not support it")
+            "server dedup requires an A3 MTE server dedup or A5 UDMA build")
+    return ranks_per_server
+
+
+def validate_a3_server(S, H, K, E, R, B, num_sms):
+    for name, value in [('S', S), ('H', H), ('K', K), ('E', E), ('R', R), ('B', B), ('num_sms', num_sms)]:
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError(f'{name} must be a positive int')
+    if E > 1024:
+        raise ValueError('A3 MTE server dedup requires E <=1024')
+    if H % 16 or H > 7168 or K not in (8, 16):
+        raise ValueError('A3 MTE server dedup requires H multiple of 16 <=7168 and K=8/16')
+    if R > 1024 or R % 16 or E % R or B != E // R:
+        raise ValueError('A3 MTE server dedup requires R divisible by16 <=1024 and B=E/R')
+    if num_sms != 32:
+        raise ValueError('A3 MTE server dedup requires num_sms=32')
+    if S > ((1 << 31) - 32) // K // R or R * E >= (1 << 31):
+        raise ValueError('A3 MTE server dedup route/workspace indices exceed signed int32')
 
 
 def _validate_plan_layout(ctx: dict, plan: MoonEPCommPlan) -> None:
@@ -160,6 +179,8 @@ def _validate_plan_layout(ctx: dict, plan: MoonEPCommPlan) -> None:
         raise ValueError(
             f"plan uses {plan.dedup_mode} dedup, but this Buffer was "
             f"constructed with dedup_mode={dedup_mode!r}")
+    if dedup_mode == 'server' and plan.ranks_per_server != ctx['ranks_per_server']:
+        raise ValueError('plan belongs to another server domain')
     identity = (plan.N, plan.R, plan.E, plan.B, plan.NvS, plan.K)
     expected = tuple(int(ctx[name]) for name in ('N', 'R', 'E', 'B', 'NvS', 'K'))
     if tuple(int(value) for value in identity) != expected:
@@ -235,7 +256,7 @@ def _create_context(
     udma_flags: dict | None = None,
     barrier_mode: str | None = None,
     dedup_mode: str = "rank",
-    ranks_per_server: int = RANKS_PER_SERVER,
+    ranks_per_server: int | None = None,
 ) -> dict:
     """Pre-allocate all shmem symmetric chunks and local temp buffers.
 
@@ -269,9 +290,14 @@ def _create_context(
     props = torch.npu.get_device_properties(device)
     max_sms = getattr(props, "multi_processor_count", 32)
     num_sms_dedup = _num_sms_dedup_from_env(max_sms)
-    udma_supported = _is_ascend950(device, props)
-    _validate_dedup_config(dedup_mode, ranks_per_server, R, udma_supported)
+    a3_server_available = bool(getattr(_C, 'A3_SERVER_DEDUP', False))
+    udma_supported = not a3_server_available and _is_ascend950(device, props)
+    ranks_per_server = _validate_dedup_config(
+        dedup_mode, ranks_per_server, R, udma_supported, a3_server_available)
     server_dedup = dedup_mode == "server"
+    a3_server_enabled = a3_server_available and server_dedup
+    if a3_server_enabled:
+        validate_a3_server(S, H, K, E, R, E // R if B is None else B, num_sms)
 
     ctx_udma_flags = {'planning': False, 'dispatch': True, 'combine': True,
                       'prefetch': True, 'grad_reduce': True}
@@ -340,17 +366,18 @@ def _create_context(
     # Combine owns a separate grant/done cacheline pool.  Keeping this distinct
     # from dispatch prevents the two protocols from sharing flag generations or
     # becoming coupled through their unrelated layouts.
+    # A5 launchers read process-wide UDMA flags that another Buffer can change.
+    # Keep full server sync regions on A5 even when this Buffer disabled UDMA.
+    server_sync = server_dedup and not a3_server_available
     combine_sync_bytes = R * _COMBINE_SYNC_BYTES_PER_RANK
-    if server_dedup:
+    if server_sync:
         combine_sync_bytes = R * _SERVER_COMBINE_SYNC_BYTES_PER_RANK + _SERVER_COMBINE_LOCAL_SYNC_BYTES
     combine_sync_buffer, _, _ = create_vmm_physical([combine_sync_bytes], torch.uint8, device)
     combine_sync_buffer.zero_()
     vmm_chunks['combine_sync_buffer'] = combine_sync_buffer._vmm_allocation
 
-    # Dispatch sync_buffer: Token control region followed by the four-round
-    # local sync region for the 16 Token AIVs.
     dispatch_sync_buffer, _, _ = create_vmm_physical(
-        [dispatch_sync_buffer_nbytes(R, server_dedup=server_dedup)], torch.uint8, device)
+        [dispatch_sync_buffer_nbytes(R, server_dedup=server_sync)], torch.uint8, device)
     dispatch_sync_buffer.zero_()
     vmm_chunks['dispatch_sync_buffer'] = dispatch_sync_buffer._vmm_allocation
     if server_dedup and effective_udma['combine']:
@@ -392,6 +419,7 @@ def _create_context(
         'num_sms_dedup': num_sms_dedup,
         'dedup_mode': dedup_mode,
         'ranks_per_server': ranks_per_server,
+        '_a3_server': a3_server_enabled,
         'device': device,
         '_udma_supported': udma_supported,
         '_udma_ctx_flags': ctx_udma_flags,
@@ -499,7 +527,7 @@ class Buffer:
         rank: int | None = None,
         *,
         dedup_mode: str = "rank",
-        ranks_per_server: int = RANKS_PER_SERVER,
+        ranks_per_server: int | None = None,
         **kwargs,
     ):
         """Allocate and hold all communication buffers.
@@ -1331,7 +1359,7 @@ class Buffer:
         carrier capacity before including it in downstream computation.
         """
         ctx = self._require_ctx()
-        if ctx['dedup_mode'] == 'server':
+        if ctx['dedup_mode'] == 'server' and not ctx.get('_a3_server', False):
             validate_server_dispatch_ranks(int(ctx['R']))
             if not ctx['_dispatch_use_udma']:
                 raise ValueError('server dedup requires UDMA dispatch')

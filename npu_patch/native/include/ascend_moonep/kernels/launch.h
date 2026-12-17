@@ -27,7 +27,7 @@ ASCEND_MOONEP_EXPORT void moonep_combine_kernel_do(
     uint8_t* dup_counts,
     uint8_t* hidden_sk_out,
     uint8_t* route_weights_sk_out,
-    uint8_t* tiling_host);
+    uint8_t* tiling_host, bool server_dedup = false);
 
 // Legacy rank-level dedup combine: gather scratch and bandwidth diagnostics are
 // split out of one rank-local workspace by the host op.

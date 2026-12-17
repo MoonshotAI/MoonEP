@@ -2,7 +2,7 @@
 // UBMEM implementation — uses SHMEM symmetric window and DataCopyPad + UB/MTE.
 // No URMA/UDMA, no zero-fill.
 //
-// Architecture: A2/A5, AIV launch width controlled by num_sms.
+// Architecture: A2/A3/A5, AIV launch width controlled by num_sms.
 //
 // Single-kernel design:
 //   Phase 1 (Scatter): cores split routed slots N=S*K.
@@ -10,10 +10,11 @@
 //       dst >= 0: SHMEM MTE put hidden row + write weight.
 //       dst <  0: write weight only (duplicate hidden).
 //   Phase 2 (Plan epilogue): expand duplicate hidden rows from the plan-provided
-//       dup_groups / dup_loffs / dup_counts directly in the local SHMEM tensor.
+//       dup_groups / dup_loffs / dup_counts locally or across an A3 server.
 
 #include "kernel_operator.h"
 #include "ascend_moonep/kernels/types.h"
+#include "ascend_moonep/kernels/arch_config.h"
 #include "shmem.h"
 
 using namespace AscendC;
@@ -407,7 +408,69 @@ __aicore__ void ScatterPhase(
     }
 }
 
-template <typename HiddenT>
+// Kept local for the same device-link constraint as Combine's range helper.
+__aicore__ inline uint32_t SplitGroupsBoundaryByDupN(
+    GlobalTensor<int32_t>& dup_groups_gm,
+    uint32_t n_groups,
+    uint32_t n_dup_loffs,
+    uint32_t num_blocks,
+    uint32_t boundary_idx,
+    uint32_t group_weight = 1U) {
+    if (boundary_idx == 0U || n_groups == 0U) {
+        return 0U;
+    }
+    if (boundary_idx >= num_blocks) {
+        return n_groups;
+    }
+    const uint64_t total_work =
+        static_cast<uint64_t>(n_dup_loffs) +
+        static_cast<uint64_t>(group_weight) * static_cast<uint64_t>(n_groups);
+    if (total_work == 0ULL) {
+        return static_cast<uint32_t>(
+            (static_cast<uint64_t>(n_groups) * static_cast<uint64_t>(boundary_idx)) /
+            static_cast<uint64_t>(num_blocks));
+    }
+    const uint64_t target =
+        (total_work * static_cast<uint64_t>(boundary_idx)) /
+        static_cast<uint64_t>(num_blocks);
+    uint32_t lo = 0U;
+    uint32_t hi = n_groups;
+    while (lo < hi) {
+        const uint32_t mid = lo + ((hi - lo) >> 1);
+        const int32_t raw_start = dup_groups_gm.GetValue(static_cast<uint64_t>(mid) * 3ULL + 1ULL);
+        const uint64_t dup_start = raw_start > 0 ? static_cast<uint64_t>(raw_start) : 0ULL;
+        const uint64_t key =
+            dup_start + static_cast<uint64_t>(group_weight) * static_cast<uint64_t>(mid);
+        if (key < target) {
+            lo = mid + 1U;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+__aicore__ inline void SplitGroupsByDupN(
+    GlobalTensor<int32_t>& dup_groups_gm,
+    uint32_t n_groups,
+    uint32_t n_dup_loffs,
+    uint32_t num_blocks,
+    uint32_t blk_idx,
+    uint32_t& g_begin,
+    uint32_t& g_end,
+    uint32_t group_weight = 1U) {
+    if (n_groups == 0U || num_blocks == 0U || blk_idx >= num_blocks) {
+        g_begin = 0U;
+        g_end = 0U;
+        return;
+    }
+    g_begin = SplitGroupsBoundaryByDupN(
+        dup_groups_gm, n_groups, n_dup_loffs, num_blocks, blk_idx, group_weight);
+    g_end = SplitGroupsBoundaryByDupN(
+        dup_groups_gm, n_groups, n_dup_loffs, num_blocks, blk_idx + 1U, group_weight);
+}
+
+template <typename HiddenT, bool ServerDedup>
 __aicore__ void PlanEpiloguePhase(
     LocalTensor<uint8_t> ub_base,
     __gm__ HiddenT* hidden_buf_local,
@@ -417,10 +480,12 @@ __aicore__ void PlanEpiloguePhase(
     uint32_t H,
     uint32_t NvS,
     uint32_t core_idx,
-    uint32_t core_num) {
+    uint32_t core_num,
+    uint32_t rank,
+    uint32_t R) {
 
     GlobalTensor<int32_t> cntGM;
-    cntGM.SetGlobalBuffer(const_cast<__gm__ int32_t*>(dup_counts), 2);
+    cntGM.SetGlobalBuffer(const_cast<__gm__ int32_t*>(dup_counts), ServerDedup ? R + 2 : 2);
 
     int32_t n_groups_i = cntGM.GetValue(0);
     int32_t n_dup_loffs_i = cntGM.GetValue(1);
@@ -432,8 +497,10 @@ __aicore__ void PlanEpiloguePhase(
     if (n_groups > NvS) {
         n_groups = NvS;
     }
-    if (n_dup_loffs > NvS) {
-        n_dup_loffs = NvS;
+    constexpr uint32_t rps = ascend_moonep::kServerRanksPerDomain;
+    const uint32_t loff_capacity = ServerDedup ? NvS * rps : NvS;
+    if (n_dup_loffs > loff_capacity) {
+        n_dup_loffs = loff_capacity;
     }
 
     uint32_t row_elements = H;
@@ -444,7 +511,14 @@ __aicore__ void PlanEpiloguePhase(
 
     uint32_t group_start = 0;
     uint32_t group_end = 0;
-    DispatchSplitRange(n_groups, core_num, core_idx, group_start, group_end);
+    if constexpr (ServerDedup) {
+        GlobalTensor<int32_t> grpGM;
+        grpGM.SetGlobalBuffer(const_cast<__gm__ int32_t*>(dup_groups),
+                              static_cast<uint64_t>(n_groups) * kDupGroupFields);
+        SplitGroupsByDupN(grpGM, n_groups, n_dup_loffs, core_num, core_idx, group_start, group_end, 1U);
+    } else {
+        DispatchSplitRange(n_groups, core_num, core_idx, group_start, group_end);
+    }
     if (group_start >= group_end) {
         return;
     }
@@ -462,7 +536,20 @@ __aicore__ void PlanEpiloguePhase(
     bool pipeline_hidden = row_bytes <= kScatterHiddenStageBytes;
     uint32_t hidden_stage_elements = kScatterHiddenStageBytes / sizeof(HiddenT);
     GlobalTensor<int32_t> loffGM;
-    loffGM.SetGlobalBuffer(const_cast<__gm__ int32_t*>(dup_loffs), NvS);
+    loffGM.SetGlobalBuffer(const_cast<__gm__ int32_t*>(dup_loffs), loff_capacity);
+
+    const bool nvs_pow2 = ServerDedup && (NvS != 0U) && ((NvS & (NvS - 1U)) == 0U);
+    uint32_t nvs_shift = 0U;
+    if (nvs_pow2) {
+        uint32_t tmp = NvS;
+        while (tmp > 1U) {
+            tmp >>= 1;
+            ++nvs_shift;
+        }
+    }
+    const uint32_t nvs_mask = NvS - 1U;
+    const bool can_split4 = (row_elements % 64U == 0U);
+    const uint32_t chunk_elems = row_elements >> 2;
 
     for (uint32_t tile_start = group_start; tile_start < group_end;) {
         uint32_t tile_count = group_end - tile_start;
@@ -561,15 +648,52 @@ __aicore__ void PlanEpiloguePhase(
                 if (dst_i < 0) {
                     continue;
                 }
-                uint32_t dst_loff = static_cast<uint32_t>(dst_i);
+                const uint32_t address = static_cast<uint32_t>(dst_i);
+                uint32_t target_rank = rank;
+                uint32_t dst_loff = address;
+                if constexpr (ServerDedup) {
+                    target_rank = nvs_pow2 ? (address >> nvs_shift) : (address / NvS);
+                    dst_loff = nvs_pow2 ? (address & nvs_mask) : (address % NvS);
+                    if (target_rank >= R || target_rank / rps != rank / rps) {
+                        continue;
+                    }
+                }
                 if (dst_loff >= NvS) {
                     continue;
                 }
 
-                DispatchIssueUbToGm(
-                    hidden_buf_local + static_cast<uint64_t>(dst_loff) * H,
-                    hidden_stage,
-                    row_elements);
+                __gm__ HiddenT* target =
+                    hidden_buf_local + static_cast<uint64_t>(dst_loff) * H;
+                if (!ServerDedup || target_rank == rank) {
+                    // Duplicate slot on this rank: copy UB to local GM.
+                    DispatchIssueUbToGm(target, hidden_stage, row_elements);
+                } else {
+                    // Duplicate slot on another rank in the same server.
+                    // Reuse the primary row already staged in UB. All fan-out
+                    // writes finish before this ping-pong stage is reused.
+                    if (can_split4) {
+                        DispatchIssueShmemUbPut(
+                            target + chunk_elems * 0U,
+                            hidden_stage[chunk_elems * 0U], chunk_elems,
+                            static_cast<int32_t>(target_rank), event_id);
+                        DispatchIssueShmemUbPut(
+                            target + chunk_elems * 1U,
+                            hidden_stage[chunk_elems * 1U], chunk_elems,
+                            static_cast<int32_t>(target_rank), event_id);
+                        DispatchIssueShmemUbPut(
+                            target + chunk_elems * 2U,
+                            hidden_stage[chunk_elems * 2U], chunk_elems,
+                            static_cast<int32_t>(target_rank), event_id);
+                        DispatchIssueShmemUbPut(
+                            target + chunk_elems * 3U,
+                            hidden_stage[chunk_elems * 3U], chunk_elems,
+                            static_cast<int32_t>(target_rank), event_id);
+                    } else {
+                        DispatchIssueShmemUbPut(
+                            target, hidden_stage, row_elements,
+                            static_cast<int32_t>(target_rank), event_id);
+                    }
+                }
                 has_pending_writes = true;
             }
             if (pipeline_hidden) {
@@ -591,21 +715,20 @@ __aicore__ void PlanEpiloguePhase(
     PipeBarrier<PIPE_ALL>();
 }
 
-// ============================================================
-// AscendC kernel entry point
-// ============================================================
-
 extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void moonep_dispatch_kernel(
     GM_ADDR hidden_sh_gm,         // bf16 [S, H]
     GM_ADDR route_weights_gm,     // fp32 [S, K]
     GM_ADDR dst_gm,               // int32 [S*K]
     GM_ADDR dup_groups_gm,        // int32 [NvS, 3]
-    GM_ADDR dup_loffs_gm,         // int32 [NvS]
-    GM_ADDR dup_counts_gm,        // int32 [2]
+    GM_ADDR dup_loffs_gm,         // int32 [NvS] or [ranks_per_server * NvS]
+    GM_ADDR dup_counts_gm,        // int32 [2] or [R + 2]
     GM_ADDR hidden_buf_gm,        // SHMEM bf16 [NvS, H]
     GM_ADDR route_weights_buf_gm, // SHMEM fp32 [NvS]
-    ascend_moonep::MoonEPDispatchTilingData tiling)
+    ascend_moonep::MoonEPDispatchTilingData tiling, uint64_t ffts_config)
 {
+#if defined(ASCEND_MOONEP_ARCH_A3)
+    if (tiling.server_dedup != 0) util_set_ffts_config(ffts_config);
+#endif
     uint32_t S = tiling.S;
     uint32_t H = tiling.H;
     uint32_t K = tiling.K;
@@ -642,15 +765,20 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void moonep_dispa
 
     __gm__ bf16_t* hbuf = reinterpret_cast<__gm__ bf16_t*>(hidden_buf_gm);
 
-    PlanEpiloguePhase<bf16_t>(
+#if defined(ASCEND_MOONEP_ARCH_A3)
+    if (tiling.server_dedup != 0) {
+        PlanEpiloguePhase<bf16_t, true>(ub_base, hbuf, dgrp, dloff, dcnt,
+            H, NvS, core_idx, core_count, tiling.rank, tiling.R);
+        // Complete sibling-rank expansion before any consumer reuses the shard.
+        aclshmemx_mte_quiet();
+        aclshmemx_barrier_all_vec();
+        return;
+    }
+#endif
+    PlanEpiloguePhase<bf16_t, false>(
         ub_base, hbuf, dgrp, dloff, dcnt,
-        H, NvS, core_idx, core_count);
+        H, NvS, core_idx, core_count, tiling.rank, tiling.R);
 }
-
-
-// ============================================================
-// Host-side launcher (C-linkage)
-// ============================================================
 
 extern "C" __attribute__((visibility("default")))
 void moonep_dispatch_kernel_do(
@@ -667,6 +795,10 @@ void moonep_dispatch_kernel_do(
 {
     auto* td = reinterpret_cast<ascend_moonep::MoonEPDispatchTilingData*>(tiling_host);
 
+    uint64_t ffts_config = 0;
+#if defined(ASCEND_MOONEP_ARCH_A3)
+    if (td->server_dedup != 0) ffts_config = shmemx_get_ffts_config();
+#endif
     moonep_dispatch_kernel<<<td->block_dim, nullptr, stream>>>(
         hidden_sh,
         route_weights,
@@ -676,5 +808,5 @@ void moonep_dispatch_kernel_do(
         dup_counts,
         hidden_buf,
         route_weights_buf,
-        *td);
+        *td, ffts_config);
 }

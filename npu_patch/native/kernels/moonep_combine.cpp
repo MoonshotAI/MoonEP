@@ -37,6 +37,7 @@ using namespace AscendC;
 using half_t = __fp16;
 using bf16_t = bfloat16_t;
 using ascend_moonep::MoonEPCombineTilingData;
+#include "ascend_moonep/kernels/arch_config.h"
 
 namespace {
 
@@ -53,6 +54,16 @@ constexpr int32_t kCombinePrologueGroupsStageMax = 1024;
 constexpr int32_t kCombinePrologueLoffStageMax = 1024;
 // primary + dups in one group ≤ K (topk); keep stack list off the loff window size.
 constexpr int32_t kCombinePrologueMaxSrcsPerGroup = 1 + kMaxK;
+
+constexpr uint32_t kCombineServerMetaBytes = static_cast<uint32_t>(kAlignInt32) * sizeof(int32_t);
+constexpr uint32_t kCombineServerWeightWindowBytes = static_cast<uint32_t>(kAlignInt32) * sizeof(float);
+constexpr uint32_t kCombineServerWeightBatchBytes = static_cast<uint32_t>(kMaxK) * kCombineServerWeightWindowBytes;
+constexpr int32_t kCombineServerMaxHidden = 7168;
+constexpr uint32_t kCombineServerControlScratchBytes =
+    kCombinePrologueGroupsStageMax * kCombineDupGroupFields * sizeof(int32_t) +
+    kCombinePrologueLoffStageMax * sizeof(int32_t) + 64 + 64 + 64 + kCombineServerMetaBytes;
+constexpr uint32_t kCombineServerBatchUbEndAtMaxHidden = 16U * kCombineServerMaxHidden + kCombineServerControlScratchBytes + kCombineServerWeightBatchBytes;
+static_assert(kCombineServerBatchUbEndAtMaxHidden <= kUbBytes);
 
 __aicore__ inline int32_t AlignUpI(int32_t n, int32_t a) {
     return ((n + a - 1) / a) * a;
@@ -75,7 +86,7 @@ __aicore__ inline __ubuf__ T* UbPtr(LocalTensor<T> ub)
         static_cast<uintptr_t>(ub.address_.bufferAddr));
 }
 
-template <typename T>
+template <typename T, bool ServerDedup = false>
 class MoonEPCombine {
     static_assert(std::is_same_v<T, bf16_t>, "moonEP_combine payload is bf16");
 
@@ -104,6 +115,7 @@ public:
         K_ = static_cast<int32_t>(tiling.num_topk);
         with_weight_ = static_cast<int32_t>(tiling.with_weight);
         N_ = S_ * K_;
+        const int32_t dup_loff_capacity = (N_ * (ServerDedup ? static_cast<int32_t>(ascend_moonep::kServerRanksPerDomain) : 1));
 
         SplitRange(S_, blk_cnt_, blk_idx_, s_beg_, s_end_);
         n_tokens_ = (s_end_ > s_beg_) ? (s_end_ - s_beg_) : 0;
@@ -123,8 +135,9 @@ public:
         gmDupGroups_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(dup_groups),
             static_cast<int64_t>(N_) * 3);
         gmDupLoffs_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(dup_loffs),
-            static_cast<int64_t>(N_));
-        gmDupCounts_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(dup_counts), 8);
+            static_cast<int64_t>(dup_loff_capacity));
+        gmDupCounts_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(dup_counts),
+            ServerDedup ? static_cast<int64_t>(world_size_) + 2 : 2);
 
         sk_stride_ = AlignUpI(K_ > 0 ? K_ : 1, kAlignInt32);
         if (with_weight_) {
@@ -170,11 +183,15 @@ public:
         if (n_groups_ < 0) n_groups_ = 0;
         if (n_groups_ > N_) n_groups_ = N_;
         if (n_dup_loffs_ < 0) n_dup_loffs_ = 0;
-        if (n_dup_loffs_ > N_) n_dup_loffs_ = N_;
+        if (n_dup_loffs_ > dup_loff_capacity) n_dup_loffs_ = dup_loff_capacity;
     }
 
     __aicore__ inline void Process()
     {
+        if constexpr (ServerDedup) {
+            PipeBarrier<PIPE_ALL>();
+            aclshmemx_barrier_all_vec();
+        }
         if (n_groups_ > 0) {
             ProcessPrologue();
         }
@@ -184,6 +201,7 @@ public:
         if (n_tokens_ > 0) {
             ProcessCombine();
         }
+        // Keep this shard alive until every PE has finished its remote reads.
         PipeBarrier<PIPE_ALL>();
         aclshmemx_barrier_all_vec();
     }
@@ -231,7 +249,7 @@ private:
     }
 
     // Weight MTE2 helpers — EVENT_ID2/3 only (AccumulateRow owns ID0/1).
-    __aicore__ inline void IssueWeightLoad(
+    __aicore__ inline void IssueWeightCopy(
         LocalTensor<float> ubW, int32_t pe, int32_t loff, TEventID event_id)
     {
         int32_t base = (loff / kAlignInt32) * kAlignInt32;
@@ -250,6 +268,12 @@ private:
             aclshmemx_mte_get_nbi(
                 UbPtr(ubW), sym, static_cast<uint32_t>(kAlignInt32), pe, event_id);
         }
+    }
+
+    __aicore__ inline void IssueWeightLoad(
+        LocalTensor<float> ubW, int32_t pe, int32_t loff, TEventID event_id)
+    {
+        IssueWeightCopy(ubW, pe, loff, event_id);
         SetFlag<HardEvent::MTE2_S>(event_id);
     }
 
@@ -265,6 +289,20 @@ private:
         return pe >= 0 && pe < world_size_ && loff >= 0 && loff < N_;
     }
 
+    __aicore__ inline void LoadGroupWindow(
+        LocalTensor<int32_t> target, int32_t group_begin, int32_t group_count)
+    {
+        DataCopyExtParams copy(1,
+            static_cast<uint32_t>(group_count * kCombineDupGroupFields * sizeof(int32_t)),
+            0, 0, 0);
+        DataCopyPadExtParams<int32_t> pad{false, 0, 0, 0};
+        DataCopyPad(target,
+            gmDupGroups_[static_cast<int64_t>(group_begin) * kCombineDupGroupFields],
+            copy, pad);
+        SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
+    }
+
     // Plan contract: groups are emitted in order with contiguous, non-overlapping
     // dup_loffs slices (dup_start monotonically increasing). An AIV's contiguous
     // group range therefore maps to one contiguous loff span = [first.dup_start,
@@ -276,25 +314,14 @@ private:
         int32_t& loff_span_start,
         int32_t& loff_span_end)
     {
-        DataCopy(
-            groupStage,
-            gmDupGroups_[static_cast<int64_t>(group_beg) * kCombineDupGroupFields],
-            kAlignInt32);
-        SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
-        WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
+        LoadGroupWindow(groupStage, group_beg, 1);
         int32_t start0 = groupStage.GetValue(1);
         int32_t n0 = groupStage.GetValue(2);
 
         int32_t start1 = start0;
         int32_t n1 = n0;
         if (group_end - group_beg > 1) {
-            DataCopy(
-                groupStage,
-                gmDupGroups_[static_cast<int64_t>(group_end - 1) *
-                             kCombineDupGroupFields],
-                kAlignInt32);
-            SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
-            WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
+            LoadGroupWindow(groupStage, group_end - 1, 1);
             start1 = groupStage.GetValue(1);
             n1 = groupStage.GetValue(2);
         }
@@ -363,7 +390,16 @@ private:
     {
         int32_t group_beg = 0;
         int32_t group_end = 0;
-        SplitRange(n_groups_, blk_cnt_, blk_idx_, group_beg, group_end);
+        if constexpr (ServerDedup) {
+            uint32_t begin = 0, end = 0;
+            SplitGroupsByDupN(gmDupGroups_, static_cast<uint32_t>(n_groups_),
+                static_cast<uint32_t>(n_dup_loffs_), static_cast<uint32_t>(blk_cnt_),
+                static_cast<uint32_t>(blk_idx_), begin, end, 1U);
+            group_beg = static_cast<int32_t>(begin);
+            group_end = static_cast<int32_t>(end);
+        } else {
+            SplitRange(n_groups_, blk_cnt_, blk_idx_, group_beg, group_end);
+        }
         if (group_beg >= group_end) {
             return;
         }
@@ -392,13 +428,7 @@ private:
             if (g_count > kCombinePrologueGroupsStageMax) {
                 g_count = kCombinePrologueGroupsStageMax;
             }
-            int32_t group_elems = g_count * kCombineDupGroupFields;
-            DataCopy(
-                groupStage,
-                gmDupGroups_[static_cast<int64_t>(g0) * kCombineDupGroupFields],
-                AlignUpI(group_elems, kAlignInt32));
-            SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
-            WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
+            LoadGroupWindow(groupStage, g0, g_count);
 
             for (int32_t li = 0; li < g_count; ++li) {
                 int32_t base = li * kCombineDupGroupFields;
@@ -473,22 +503,46 @@ private:
         LocalTensor<T> row1 = UB<T>(offRow1_);
         int64_t prim_off = static_cast<int64_t>(primary_loff) * H_;
 
-        // primary + valid dups in one list; ping-pong same as AccumulateRow
-        // (avoid unconditional V_MTE2 waits that deadlock when a flag was
-        // already consumed or never produced).
+        int32_t src_pe[ServerDedup ? kCombinePrologueMaxSrcsPerGroup : 1];
         int32_t src_loff[kCombinePrologueMaxSrcsPerGroup];
+        src_pe[0] = my_rank_;
         src_loff[0] = primary_loff;
         int32_t n_src = 1;
+        const uint32_t n_u = static_cast<uint32_t>(N_);
+        const bool n_pow2 = ServerDedup && (n_u != 0U) && ((n_u & (n_u - 1U)) == 0U);
+        uint32_t n_shift = 0U;
+        if (n_pow2) {
+            uint32_t tmp = n_u;
+            while (tmp > 1U) {
+                tmp >>= 1;
+                ++n_shift;
+            }
+        }
+        const uint32_t n_mask = n_u - 1U;
+        constexpr int32_t rps = ascend_moonep::kServerRanksPerDomain;
+
         for (int32_t d = 0;
              d < dup_count && n_src < kCombinePrologueMaxSrcsPerGroup;
              ++d) {
-            int32_t dup_loff = DupLoffAt(
+            int32_t address = DupLoffAt(
                 dup_start + d, stage_loffs, loffStage, loff_span_start);
-            if (dup_loff < 0 || dup_loff >= N_) continue;
+            if (address < 0) continue;
+            const uint32_t addr_u = static_cast<uint32_t>(address);
+            int32_t pe = ServerDedup
+                ? (n_pow2 ? static_cast<int32_t>(addr_u >> n_shift) : (address / N_))
+                : my_rank_;
+            int32_t dup_loff = ServerDedup
+                ? (n_pow2 ? static_cast<int32_t>(addr_u & n_mask) : (address % N_))
+                : address;
+            if (pe < 0 || pe >= world_size_ || dup_loff < 0 || dup_loff >= N_) continue;
+            if constexpr (ServerDedup) {
+                if (pe / rps != my_rank_ / rps) continue;
+                src_pe[n_src] = pe;
+            }
             src_loff[n_src++] = dup_loff;
         }
 
-        IssueHiddenLoad(row0, my_rank_, src_loff[0], EVENT_ID0);
+        IssueHiddenLoad(row0, (ServerDedup ? src_pe[0] : my_rank_), src_loff[0], EVENT_ID0);
 
         bool ping_pending = false;
         bool pong_pending = false;
@@ -510,7 +564,7 @@ private:
                     WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
                     pong_pending = false;
                 }
-                IssueHiddenLoad(next_row, my_rank_, src_loff[next_i], next_ev);
+                IssueHiddenLoad(next_row, (ServerDedup ? src_pe[next_i] : my_rank_), src_loff[next_i], next_ev);
             }
 
             if (i == 0) {
@@ -536,7 +590,6 @@ private:
             WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
         }
 
-        // Store via independent stage — do not drain; next group can accumulate.
         TEventID store_ev =
             prologue_store_stage_ == 0 ? EVENT_ID2 : EVENT_ID3;
         LocalTensor<T> store_row = prologue_store_stage_ == 0
@@ -709,13 +762,33 @@ private:
         return 1;
     }
 
-    // No-weight: classic compact primary ping-pong (Issue-next before Cast).
-    // Must stay bit-equivalent in sync shape to the pre-weight-opt path so
-    // --no-weights latency does not regress.
-    __aicore__ inline void AccumulateRowNoWeight(
+    __aicore__ inline LocalTensor<float> WeightWindow(int32_t k)
+    {
+        const uint32_t offset = static_cast<uint32_t>(AlignUpI(
+            static_cast<int32_t>(offMeta_ + kCombineServerMetaBytes), 32));
+        return UB<float>(offset + static_cast<uint32_t>(k) * kCombineServerWeightWindowBytes);
+    }
+
+    // Issue the remaining windows and signal the entire batch once.
+    __aicore__ inline void IssueWeightBatch(
+        const bool (&valid)[kMaxK], const int32_t (&drank)[kMaxK],
+        const int32_t (&loff)[kMaxK], int32_t first, int32_t second)
+    {
+        for (int32_t k = 0; k < K_; ++k) {
+            if (valid[k] && k != first && k != second) {
+                IssueWeightCopy(WeightWindow(k), drank[k], loff[k], EVENT_ID2);
+            }
+        }
+        SetFlag<HardEvent::MTE2_S>(EVENT_ID2);
+    }
+
+    // Compact primary ping-pong. Only weighted server rows use the batch windows.
+    template <bool BatchWeights>
+    __aicore__ inline void AccumulatePrimaryRows(
         const int32_t (&load_mask)[kMaxK],
         const int32_t (&drank)[kMaxK],
-        const int32_t (&loff)[kMaxK])
+        const int32_t (&loff)[kMaxK],
+        LocalTensor<float> ubSk)
     {
         LocalTensor<float> acc = UB<float>(offAcc_);
         LocalTensor<float> tmpF = UB<float>(offTmp_);
@@ -725,9 +798,25 @@ private:
         int32_t src_pe[kMaxK];
         int32_t src_loff[kMaxK];
         int32_t n_src = 0;
+        bool valid[kMaxK];
+        bool any_weight = false;
+        int32_t first = -1;
+        int32_t second = -1;
         for (int32_t k = 0; k < K_; ++k) {
+            if constexpr (BatchWeights) {
+                valid[k] = WeightRouteValid(drank[k], loff[k]);
+                if (!valid[k]) {
+                    ubSk.SetValue(k, 0.0f);
+                    continue;
+                }
+                any_weight = true;
+            }
             if (!load_mask[k]) {
                 continue;
+            }
+            if constexpr (BatchWeights) {
+                if (n_src == 0) first = k;
+                if (n_src == 1) second = k;
             }
             src_pe[n_src] = drank[k];
             src_loff[n_src] = loff[k];
@@ -737,10 +826,29 @@ private:
         if (n_src == 0) {
             Duplicate(acc, 0.0f, h_fp32_n_);
             PipeBarrier<PIPE_V>();
-            return;
+            if (!any_weight) return;
         }
-
-        IssueHiddenLoad(row0, src_pe[0], src_loff[0], EVENT_ID0);
+        if constexpr (BatchWeights) {
+            if (n_src >= 2) {
+                for (int32_t k = 0; k < K_; ++k) {
+                    if (valid[k] && k != first && k != second) {
+                        second = k;
+                        break;
+                    }
+                }
+            }
+        }
+        if (n_src > 0) {
+            IssueHiddenLoad(row0, src_pe[0], src_loff[0], EVENT_ID0);
+        }
+        if constexpr (BatchWeights) {
+            if (n_src < 2) {
+                IssueWeightBatch(valid, drank, loff, -1, -1);
+            } else {
+                IssueWeightCopy(WeightWindow(first), drank[first], loff[first], EVENT_ID2);
+                IssueWeightCopy(WeightWindow(second), drank[second], loff[second], EVENT_ID2);
+            }
+        }
 
         bool ping_pending = false;
         bool pong_pending = false;
@@ -781,6 +889,11 @@ private:
                 pong_pending = true;
             }
             cur = 1 - cur;
+            if constexpr (BatchWeights) {
+                if (i == 0 && n_src >= 2) {
+                    IssueWeightBatch(valid, drank, loff, first, second);
+                }
+            }
         }
 
         if (ping_pending) {
@@ -788,6 +901,14 @@ private:
         }
         if (pong_pending) {
             WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
+        }
+        if constexpr (BatchWeights) {
+            WaitFlag<HardEvent::MTE2_S>(EVENT_ID2);
+            for (int32_t k = 0; k < K_; ++k) {
+                if (!valid[k]) continue;
+                int32_t base = (loff[k] / kAlignInt32) * kAlignInt32;
+                ubSk.SetValue(k, WeightWindow(k).GetValue(loff[k] - base));
+            }
         }
     }
 
@@ -951,10 +1072,14 @@ private:
         int32_t do_weight)
     {
         if (!do_weight) {
-            AccumulateRowNoWeight(load_mask, drank, loff);
+            AccumulatePrimaryRows<false>(load_mask, drank, loff, ubSk);
             return;
         }
-        AccumulateRowWithWeight(load_mask, drank, loff, ubSk);
+        if constexpr (ServerDedup) {
+            AccumulatePrimaryRows<true>(load_mask, drank, loff, ubSk);
+        } else {
+            AccumulateRowWithWeight(load_mask, drank, loff, ubSk);
+        }
     }
 
     GlobalTensor<T> gmHiddenLocal_;
@@ -990,8 +1115,72 @@ private:
     int32_t prologue_store_stage_ = 0;
     int32_t combine_store_stage_ = 0;
     int32_t sk_mte3_pending_ = 0;
+
+    // Keep this operator-local until device linking is verified; do not depend
+    // on CMake unity source order or put a new implementation in a header.
+    __aicore__ inline uint32_t SplitGroupsBoundaryByDupN(
+        GlobalTensor<int32_t>& dup_groups_gm,
+        uint32_t n_groups,
+        uint32_t n_dup_loffs,
+        uint32_t num_blocks,
+        uint32_t boundary_idx,
+        uint32_t group_weight = 1U) {
+        if (boundary_idx == 0U || n_groups == 0U) {
+            return 0U;
+        }
+        if (boundary_idx >= num_blocks) {
+            return n_groups;
+        }
+        const uint64_t total_work =
+            static_cast<uint64_t>(n_dup_loffs) +
+            static_cast<uint64_t>(group_weight) * static_cast<uint64_t>(n_groups);
+        if (total_work == 0ULL) {
+            return static_cast<uint32_t>(
+                (static_cast<uint64_t>(n_groups) * static_cast<uint64_t>(boundary_idx)) /
+                static_cast<uint64_t>(num_blocks));
+        }
+        const uint64_t target =
+            (total_work * static_cast<uint64_t>(boundary_idx)) /
+            static_cast<uint64_t>(num_blocks);
+        uint32_t lo = 0U;
+        uint32_t hi = n_groups;
+        while (lo < hi) {
+            const uint32_t mid = lo + ((hi - lo) >> 1);
+            const int32_t raw_start = dup_groups_gm.GetValue(static_cast<uint64_t>(mid) * 3ULL + 1ULL);
+            const uint64_t dup_start = raw_start > 0 ? static_cast<uint64_t>(raw_start) : 0ULL;
+            const uint64_t key =
+                dup_start + static_cast<uint64_t>(group_weight) * static_cast<uint64_t>(mid);
+            if (key < target) {
+                lo = mid + 1U;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+
+    __aicore__ inline void SplitGroupsByDupN(
+        GlobalTensor<int32_t>& dup_groups_gm,
+        uint32_t n_groups,
+        uint32_t n_dup_loffs,
+        uint32_t num_blocks,
+        uint32_t blk_idx,
+        uint32_t& g_begin,
+        uint32_t& g_end,
+        uint32_t group_weight = 1U) {
+        if (n_groups == 0U || num_blocks == 0U || blk_idx >= num_blocks) {
+            g_begin = 0U;
+            g_end = 0U;
+            return;
+        }
+        g_begin = SplitGroupsBoundaryByDupN(
+            dup_groups_gm, n_groups, n_dup_loffs, num_blocks, blk_idx, group_weight);
+        g_end = SplitGroupsBoundaryByDupN(
+            dup_groups_gm, n_groups, n_dup_loffs, num_blocks, blk_idx + 1U, group_weight);
+    }
 };
 
+template <bool ServerDedup = false>
 __aicore__ inline void MoonEPCombineEntry(
     GM_ADDR hidden_buf,
     GM_ADDR weight_buf,
@@ -1006,7 +1195,7 @@ __aicore__ inline void MoonEPCombineEntry(
     int32_t blk_idx = get_block_idx() * get_subblockdim() + get_subblockid();
     int32_t blk_cnt = get_block_num() * get_subblockdim();
 
-    MoonEPCombine<bf16_t> op;
+    MoonEPCombine<bf16_t, ServerDedup> op;
     op.Init(hidden_buf, weight_buf, dst, dup_groups, dup_loffs, dup_counts,
             hidden_sk_out, route_weights_sk_out, tiling, blk_idx, blk_cnt);
     op.Process();
@@ -1014,7 +1203,8 @@ __aicore__ inline void MoonEPCombineEntry(
 
 }  // namespace
 
-extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void moonep_combine_kernel(
+template <bool ServerDedup>
+[[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void moonep_combine_kernel(
     GM_ADDR hidden_buf,
     GM_ADDR weight_buf,
     GM_ADDR dst,
@@ -1023,9 +1213,10 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void moonep_combi
     GM_ADDR dup_counts,
     GM_ADDR hidden_sk_out,
     GM_ADDR route_weights_sk_out,
-    MoonEPCombineTilingData tiling)
+    MoonEPCombineTilingData tiling, uint64_t ffts_config)
 {
-    MoonEPCombineEntry(hidden_buf, weight_buf, dst,
+    if constexpr (ServerDedup) util_set_ffts_config(ffts_config);
+    MoonEPCombineEntry<ServerDedup>(hidden_buf, weight_buf, dst,
                        dup_groups, dup_loffs, dup_counts,
                        hidden_sk_out, route_weights_sk_out, tiling);
 }
@@ -1040,17 +1231,30 @@ extern "C" ASCEND_MOONEP_EXPORT void moonep_combine_kernel_do(
     uint8_t* dup_counts,
     uint8_t* hidden_sk_out,
     uint8_t* route_weights_sk_out,
-    uint8_t* tiling_host)
+    uint8_t* tiling_host, bool server_dedup)
 {
     auto* td = reinterpret_cast<MoonEPCombineTilingData*>(tiling_host);
-    moonep_combine_kernel<<<td->block_dim, nullptr, stream>>>(
-        hidden_buf,
-        weight_buf,
-        dst,
-        dup_groups,
-        dup_loffs,
-        dup_counts,
-        hidden_sk_out,
-        route_weights_sk_out,
-        *td);
+    uint64_t ffts_config = 0;
+#if defined(ASCEND_MOONEP_ARCH_A3)
+    if (server_dedup) ffts_config = shmemx_get_ffts_config();
+#endif
+    const auto launch = [&](auto server) {
+        moonep_combine_kernel<decltype(server)::value><<<td->block_dim, nullptr, stream>>>(
+            hidden_buf,
+            weight_buf,
+            dst,
+            dup_groups,
+            dup_loffs,
+            dup_counts,
+            hidden_sk_out,
+            route_weights_sk_out,
+            *td, ffts_config);
+    };
+#if defined(ASCEND_MOONEP_ARCH_A3)
+    if (server_dedup) {
+        launch(std::true_type{});
+        return;
+    }
+#endif
+    launch(std::false_type{});
 }

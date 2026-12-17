@@ -33,7 +33,7 @@ import torch_npu
 from generate_topk_routing import generate_topk_routing
 
 from npu_patch._device import local_device_index
-from npu_patch import Buffer, ShmemRuntime
+from npu_patch import Buffer, ShmemRuntime, _C
 from npu_patch.buffer_c import reset_symmetric_descriptors
 from kernel_test_utils import assert_close_all_ranks
 
@@ -156,13 +156,17 @@ def _lifetime_weights(rank: int, S: int, K: int, iteration: int) -> torch.Tensor
     return weights_sk_for(rank, S, K) + 10000.0 * iteration
 
 
-def run_lifetime_case(rank: int, local_rank: int, R: int, use_udma: bool) -> None:
+def run_lifetime_case(rank: int, local_rank: int, R: int, use_udma: bool,
+                      dedup_mode: str = "rank") -> None:
     dev = f"npu:{local_device_index(local_rank)}"
     S, K, H = LIFETIME_S, LIFETIME_K, LIFETIME_H
+    if dedup_mode == "server":
+        K = 8  # A3 server supports K=8/16; leave the existing rank case intact.
     E = R * 4
     buffer = None
     try:
-        buffer = Buffer(S, H, K, E, R, explicitly_destroy=True, use_udma=use_udma)
+        buffer = Buffer(S, H, K, E, R, explicitly_destroy=True,
+                        use_udma=use_udma, dedup_mode=dedup_mode)
         if not ShmemRuntime.is_initialized():
             init_shmem(group=None, enable_udma=use_udma)
 
@@ -170,7 +174,7 @@ def run_lifetime_case(rank: int, local_rank: int, R: int, use_udma: bool) -> Non
             S, K, E, R, 0.0, "cpu", 1234, all_ranks=True)
         topk_this = topk_all[rank].to(dev)
         tpe_this = tpe_all[rank].to(dev)
-        label = f"lifetime (R={R}, use_udma={use_udma})"
+        label = f"lifetime (R={R}, use_udma={use_udma}, mode={dedup_mode})"
 
         # Round 0 plans with the ordinary host-synchronized path; the plan is
         # reused by every later round (same routing, changing payload).
@@ -228,12 +232,22 @@ def test_buffer_combine(dist_env, case, use_udma):
 
 
 @pytest.mark.parametrize("use_udma", [True, False], ids=["urma", "mte"])
-def test_combine_shard_lifetime(dist_env, use_udma):
+@pytest.mark.parametrize("dedup_mode", ["rank", "server"])
+def test_combine_shard_lifetime(dist_env, use_udma, dedup_mode):
     rank, local_rank, R = dist_env
+    if dedup_mode == "server":
+        a3_server = bool(getattr(_C, "A3_SERVER_DEDUP", False))
+        if a3_server and use_udma:
+            pytest.skip("A3 server uses MTE")
+        if not use_udma and not a3_server:
+            pytest.skip("MTE server requires an A3 server build")
+        domain = 16 if a3_server else 8
+        if R % domain:
+            pytest.skip(f"server lifetime requires complete {domain}-rank domains")
     if rank == 0:
         print(f"[test_combine_shard_lifetime] R={R} use_udma={use_udma} "
               f"rounds={LIFETIME_ROUNDS}")
-    run_lifetime_case(rank, local_rank, R, use_udma)
+    run_lifetime_case(rank, local_rank, R, use_udma, dedup_mode)
 
 
 if __name__ == "__main__":

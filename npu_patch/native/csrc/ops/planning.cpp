@@ -14,7 +14,6 @@ namespace {
 constexpr int64_t kMinPlanningCores = 8;
 constexpr int64_t kMaxPlanningCores = 56;
 constexpr int64_t kMaxPlanningRanks = 1024;
-constexpr int64_t kPlanningRanksPerServer = ascend_moonep::kMoonEPDispatchRanksPerServer;
 constexpr int64_t kInt32Bytes = 4;
 constexpr int64_t kUbAlignBytes = 32;
 constexpr int64_t kAlignElems = kUbAlignBytes / kInt32Bytes;
@@ -212,6 +211,13 @@ PlanningWorkspaceLayout MakePlanningWorkspaceLayout(
     int64_t world_size,
     int64_t core_num,
     bool server_dedup) {
+#if defined(ASCEND_MOONEP_ARCH_A3)
+    if (server_dedup) {
+        TORCH_CHECK(num_experts > 0 && num_experts <= 1024, "A3 server planning requires 0<E<=1024");
+        CheckA3ServerShape(num_tokens, num_topk, world_size, core_num);
+    }
+#endif
+
     TORCH_CHECK(num_tokens > 0, "num_tokens must be positive");
     TORCH_CHECK(num_topk > 0, "num_topk must be positive");
     TORCH_CHECK(num_experts > 0, "num_experts must be positive");
@@ -420,6 +426,14 @@ int64_t PlanningSymmetricWorkspaceBytes(
     TORCH_CHECK(world_size <= kMaxPlanningRanks && num_experts <= std::numeric_limits<int32_t>::max() &&
                 num_max_tokens_per_rank <= std::numeric_limits<int32_t>::max(),
                 "planning workspace dimensions must fit device indices");
+#if defined(ASCEND_MOONEP_ARCH_A3)
+    if (server_dedup) {
+        TORCH_CHECK(num_experts <= 1024, "A3 server planning requires E <= 1024, got ", num_experts);
+        TORCH_CHECK(world_size % ascend_moonep::kServerRanksPerDomain == 0,
+                    "A3 server planning requires world_size divisible by ",
+                    ascend_moonep::kServerRanksPerDomain, ", got ", world_size);
+    }
+#endif
     const int64_t dup_rank_counts_off = AlignUp(num_experts, kAlignElems);
     const int64_t dup_payload_done_off = dup_rank_counts_off +
         CheckedMul(
@@ -431,7 +445,7 @@ int64_t PlanningSymmetricWorkspaceBytes(
     const int64_t dup_loffs_off =
         dup_groups_off + AlignUp(num_max_tokens_per_rank * 3, kAlignElems);
     const int64_t dup_capacity = server_dedup
-        ? CheckedMul(kPlanningRanksPerServer, num_max_tokens_per_rank, "server dup capacity")
+        ? CheckedMul(ascend_moonep::kServerRanksPerDomain, num_max_tokens_per_rank, "server dup capacity")
         : num_max_tokens_per_rank;
     const int64_t required_ints = dup_loffs_off + AlignUp(dup_capacity, kAlignElems);
     TORCH_CHECK(required_ints <= std::numeric_limits<int32_t>::max(),
@@ -519,8 +533,9 @@ torch::Tensor Planning(
     TORCH_CHECK(server_dedup == counts_server_dedup,
                 "planning dedup mode must match the plan tables: plan has ",
                 counts_server_dedup ? "server" : "rank", " dedup tables");
-    TORCH_CHECK(!server_dedup || world_size % kPlanningRanksPerServer == 0,
-                "server planning requires world_size divisible by 8");
+    TORCH_CHECK(!server_dedup || world_size % ascend_moonep::kServerRanksPerDomain == 0,
+                "server planning requires world_size divisible by ",
+                ascend_moonep::kServerRanksPerDomain, ", got ", world_size);
     TORCH_CHECK(num_max_tokens_per_rank >= route_count && (!server_dedup || num_max_tokens_per_rank == route_count),
                 "server planning requires NvS == S*K; rank planning requires NvS >= S*K");
     TORCH_CHECK(topk_idx.numel() == route_count,
@@ -530,7 +545,7 @@ torch::Tensor Planning(
                 "cu_seqlens shape mismatch");
     TORCH_CHECK(experts_to_copy.numel() == world_size * num_prefetch_slots,
                 "experts_to_copy shape mismatch");
-    const int64_t dup_capacity = server_dedup ? kPlanningRanksPerServer * num_max_tokens_per_rank :
+    const int64_t dup_capacity = server_dedup ? ascend_moonep::kServerRanksPerDomain * num_max_tokens_per_rank :
         num_max_tokens_per_rank;
     const int64_t count_size = server_dedup ? world_size + 2 : 2;
     TORCH_CHECK(dup_groups.dim() == 2 && dup_groups.size(0) == num_max_tokens_per_rank &&
@@ -545,6 +560,12 @@ torch::Tensor Planning(
         reinterpret_cast<uintptr_t>(local_workspace.data_ptr()) % kUbAlignBytes == 0,
         "planning local workspace base must be 32-byte aligned");
 
+#if defined(ASCEND_MOONEP_ARCH_A3)
+    if (server_dedup) {
+        TORCH_CHECK(!use_udma && !combine_workspace.defined(),
+                    "A3 server uses MTE and does not produce an A5 combine execution plan");
+    }
+#endif
     const auto layout = MakePlanningWorkspaceLayout(
         num_tokens, num_topk, num_experts, world_size, core_num, server_dedup);
     TORCH_CHECK(local_workspace.numel() >= layout.total_elems,
@@ -603,6 +624,10 @@ torch::Tensor Planning(
 
     // SHMEM initializes FFTS where required; A5 legitimately returns zero.
     const uint64_t ffts_addr = shmemx_get_ffts_config();
+#if defined(ASCEND_MOONEP_ARCH_A3)
+    TORCH_CHECK(!server_dedup || ffts_addr != 0,
+                "A3 server planning requires initialized SHMEM FFTS configuration");
+#endif
     const auto launch_planning = [&](auto launcher) {
         launcher(
             topk_idx,
@@ -626,7 +651,7 @@ torch::Tensor Planning(
             reinterpret_cast<void*>(static_cast<uintptr_t>(symmetric_workspace_addr)),
             ffts_addr);
     };
-    if (server_dedup) {
+    if (server_dedup && !A3ServerAvailable()) {
         launch_planning(LaunchPlanningServerDedupKernel);
     } else {
         launch_planning(LaunchPlanningLegacyKernel);

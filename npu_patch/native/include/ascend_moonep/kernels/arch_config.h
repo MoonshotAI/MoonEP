@@ -20,4 +20,11 @@ inline constexpr uint32_t kPlanningUbSizeBytes = 216 * 1024;
 inline constexpr uint32_t kPlanningUbSizeBytes = 192 * 1024;
 #endif
 
+// Physical server domain; rank-mode metadata is unchanged.
+#if defined(ASCEND_MOONEP_ARCH_A3)
+inline constexpr uint32_t kServerRanksPerDomain = 16;
+#else
+inline constexpr uint32_t kServerRanksPerDomain = 8;
+#endif
+
 } // namespace ascend_moonep

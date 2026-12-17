@@ -97,11 +97,14 @@ def _check_dispatch_inputs(
     )
     # The source prefix in counts marks the server protocol; rank plans keep their original capacity.
     server_dedup = plan.dedup_mode == "server"
-    if server_dedup and R % RANKS_PER_SERVER != 0:
-        raise ValueError("server dedup requires R divisible by 8")
-    if server_dedup and not ctx.get("_dispatch_use_udma", False):
-        raise ValueError("server dedup requires UDMA dispatch")
-    dup_capacity = RANKS_PER_SERVER * NvS if server_dedup else NvS
+    if plan.dedup_mode != ctx.get('dedup_mode', 'rank'):
+        raise ValueError('plan dedup mode must match the Buffer')
+    rps = ctx.get('ranks_per_server', RANKS_PER_SERVER)
+    if server_dedup and (plan.ranks_per_server != rps or R % rps):
+        raise ValueError('plan must match the complete server domains of this Buffer')
+    if server_dedup and not (ctx.get("_dispatch_use_udma", False) or ctx.get('_a3_server', False)):
+        raise ValueError("server dedup requires A3 MTE server dedup or A5 UDMA dispatch")
+    dup_capacity = rps * NvS if server_dedup else NvS
     count_size = R + 2 if server_dedup else 2
     _check_tensor(
         plan.dup_loffs,

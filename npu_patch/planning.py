@@ -13,8 +13,9 @@ from dataclasses import dataclass, field
 
 import torch
 
-# An Ascend server contains 8 ranks; the server dedup protocol sizes its capacity accordingly.
+# Default A5 domain. A3 MTE server dedup plans carry their explicit 16-rank domain.
 RANKS_PER_SERVER = 8
+_SUPPORTED_SERVER_WIDTHS = (RANKS_PER_SERVER, 16)
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,6 +38,7 @@ class MoonEPCommPlan:
     dup_groups: torch.Tensor
     dup_loffs: torch.Tensor
     dup_counts: torch.Tensor
+    ranks_per_server: int = field(default=RANKS_PER_SERVER, kw_only=True)
     # Produced by PlanningOp for UDMA combine; clone() copies its immutable tables.
     combine_execution_plan: object | None = field(default=None, repr=False, compare=False)
     # Native routing writes do not advance Tensor._version. Track this plan only,
@@ -51,9 +53,12 @@ class MoonEPCommPlan:
         NvS = int(self.NvS)
         server_dedup = self.dedup_mode == "server"
         assert NvS >= N and (not server_dedup or NvS == N), "invalid NvS for the selected dedup mode"
-        # Server mode requires a complete 8-rank board; rank mode keeps the original small-scale test capability.
+        # A5 uses eight ranks/domain; the A3 MTE server dedup backend uses sixteen.
         if server_dedup:
-            assert R > 0 and R % RANKS_PER_SERVER == 0
+            if isinstance(self.ranks_per_server, bool) or not isinstance(self.ranks_per_server, int):
+                raise TypeError('ranks_per_server must be an int')
+            assert self.ranks_per_server in _SUPPORTED_SERVER_WIDTHS
+            assert R > 0 and R % self.ranks_per_server == 0
         assert self.dst.dtype == torch.int32 and self.dst.is_contiguous()
         assert self.dst.numel() == N
         assert self.experts_to_copy.dtype == torch.int32 and self.experts_to_copy.is_contiguous()
@@ -65,7 +70,7 @@ class MoonEPCommPlan:
         assert self.dup_groups.dtype == torch.int32 and self.dup_groups.is_contiguous()
         assert tuple(self.dup_groups.shape) == (NvS, 3)
         assert self.dup_loffs.dtype == torch.int32 and self.dup_loffs.is_contiguous()
-        dup_capacity = RANKS_PER_SERVER * NvS if server_dedup else NvS
+        dup_capacity = self.ranks_per_server * NvS if server_dedup else NvS
         count_size = R + 2 if server_dedup else 2
         assert tuple(self.dup_loffs.shape) == (dup_capacity,)
         assert self.dup_counts.dtype == torch.int32 and self.dup_counts.is_contiguous()
@@ -103,6 +108,7 @@ class MoonEPCommPlan:
             NvS=self.NvS,
             K=self.K,
             _planning_generation=self._planning_generation,
+            ranks_per_server=self.ranks_per_server,
         )
         if execution is not None:
             storage = execution.storage.clone()
@@ -282,10 +288,10 @@ def allocate_planning_outputs(ctx: dict):
     server_dedup = dedup_mode == 'server'
     # Server mode addresses physical boards; an incomplete board cannot be treated as one dedup domain.
     if server_dedup:
-        if ranks_per_server != RANKS_PER_SERVER:
+        if ranks_per_server not in _SUPPORTED_SERVER_WIDTHS:
             raise NotImplementedError(
-                "server dedup kernels are compiled for "
-                f"{RANKS_PER_SERVER} ranks/server, got {ranks_per_server}")
+                "supported server domains are 8 (A5) or 16 (A3 MTE server dedup), "
+                f"got {ranks_per_server}")
         if R <= 0 or R % ranks_per_server != 0:
             raise ValueError(
                 f"server planning requires R divisible by {ranks_per_server}")
@@ -327,5 +333,6 @@ def allocate_planning_outputs(ctx: dict):
         B=B,
         NvS=NvS,
         K=K,
+        ranks_per_server=ranks_per_server,
     )
     return plan, cu_seqlens

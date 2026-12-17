@@ -11,7 +11,6 @@ dispatch-epilogue / combine-prologue steps are folded into ``DispatchOp`` and
 import torch
 
 from .kernel_op import KernelOp
-from .planning import RANKS_PER_SERVER
 from .launchers import (
     launch_combine_op,
     launch_dispatch_op,
@@ -74,7 +73,7 @@ class PlanningOp(KernelOp):
         NvS = int(ctx["NvS"])
         # Planning output capacity depends on the dedup domain; rank and server share the same operator entry.
         server_dedup = plan.dedup_mode == "server"
-        dup_capacity = RANKS_PER_SERVER * NvS if server_dedup else NvS
+        dup_capacity = plan.ranks_per_server * NvS if server_dedup else NvS
         count_size = R + 2 if server_dedup else 2
         _collect_inputs(
             "PlanningOp",
@@ -230,7 +229,7 @@ class CombineOp(KernelOp):
     def compute(self, ctx, output_sh, plan, output_sk=None,
                 shmem_instance_id: int = 0):
         server_dedup = plan.dedup_mode == "server"
-        if server_dedup:
+        if server_dedup and not ctx.get('_a3_server', False):
             if not ctx['_combine_use_udma']:
                 raise ValueError('server dedup requires UDMA combine')
             from .combine import launch_combine_prepared

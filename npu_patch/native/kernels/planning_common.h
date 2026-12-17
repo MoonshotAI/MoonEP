@@ -943,9 +943,9 @@ __aicore__ inline void MaterializeSourceDupOutputs(
     AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
 }
 
-template <class ResourceT>
+template <class ResourceT, class ConfigT = SourceDupConfig>
 __aicore__ inline void CountAndPrebuildSourceDupTiles(
-    const SourceDupConfig& config,
+    const ConfigT& config,
     const SourceDupPartition& partition,
     const SourceDupUbLayout& ub_layout,
     const SourceDupWorkspaceLayout& workspace_layout,

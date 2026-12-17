@@ -12,6 +12,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.attr("SHMEM_BUFFER_OPTIONAL_ATTR_ABI_BYTES") =
         py::int_(sizeof(aclshmemx_buffer_optional_attr_t));
 
+#if defined(ASCEND_MOONEP_ARCH_A3)
+    m.attr("A3_SERVER_DEDUP") = py::bool_(true);
+#else
+    m.attr("A3_SERVER_DEDUP") = py::bool_(false);
+#endif
     using py::arg;
     m.def("_set_world_barrier_policy", &ascend_moonep::SetWorldBarrierPolicy,
           arg("mode"), arg("num_sms"), arg("validate_only") = false);

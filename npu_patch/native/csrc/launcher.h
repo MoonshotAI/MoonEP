@@ -6,6 +6,9 @@
 
 #include "ascend_moonep/kernels/types.h"
 
+bool A3ServerAvailable();
+void CheckA3ServerShape(int64_t S, int64_t K, int64_t R, int64_t num_sms);
+
 void LaunchDeviceBarrierBench(int32_t iterations, int32_t block_dim);
 void SynchronizeCurrentNpuStream();
 
@@ -18,7 +21,7 @@ void LaunchMoonEPCombineKernel(
     torch::Tensor dup_counts,
     torch::Tensor hidden_sk_out,
     torch::Tensor route_weights_sk_out,
-    const ascend_moonep::MoonEPCombineTilingData& tiling);
+    const ascend_moonep::MoonEPCombineTilingData& tiling, bool server_dedup = false);
 
 void LaunchMoonEPDispatchKernel(
     torch::Tensor hidden_sh,

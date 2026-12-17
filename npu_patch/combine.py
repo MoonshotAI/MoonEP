@@ -119,6 +119,7 @@ def _check_combine_inputs(
     import torch
     from .launchers import _env_use_udma
     from .planning import MoonEPCommPlan
+    from .api import _validate_plan_layout
 
     if not isinstance(plan, MoonEPCommPlan):
         raise TypeError("plan must be a MoonEPCommPlan")
@@ -148,6 +149,7 @@ def _check_combine_inputs(
     H = int(ctx["H"])
     K = int(ctx["K"])
     NvS = int(ctx["NvS"])
+    _validate_plan_layout({"N": S * K, **ctx}, plan)
     if NvS != S * K:
         raise ValueError(f"Ascend combine requires NvS=S*K, got {NvS} != {S*K}")
     if rank < 0 or rank >= R:
@@ -180,22 +182,6 @@ def _check_combine_inputs(
             output_sh.device,
         )
 
-    E = int(ctx["E"])
-    B = int(ctx["B"])
-    if (
-        plan.N != S * K
-        or plan.R != R
-        or plan.E != E
-        or plan.B != B
-        or plan.K != K
-        or plan.NvS != NvS
-    ):
-        raise ValueError(
-            "plan scalar metadata must match ctx: "
-            f"plan(N={plan.N}, R={plan.R}, E={plan.E}, B={plan.B}, "
-            f"K={plan.K}, NvS={plan.NvS}) vs "
-            f"ctx(N={S*K}, R={R}, E={E}, B={B}, K={K}, NvS={NvS})"
-        )
     _check_tensor(plan.dst, "plan.dst", (S * K,), torch.int32, output_sh.device)
     _check_tensor(
         plan.dup_groups,
@@ -207,14 +193,14 @@ def _check_combine_inputs(
     _check_tensor(
         plan.dup_loffs,
         "plan.dup_loffs",
-        (8 * NvS if plan.dup_counts.numel() == plan.R + 2 else NvS,),
+        (plan.ranks_per_server * NvS if server_dedup else NvS,),
         torch.int32,
         output_sh.device,
     )
     _check_tensor(
         plan.dup_counts,
         "plan.dup_counts",
-        (plan.R + 2 if plan.dup_counts.numel() == plan.R + 2 else 2,),
+        (plan.R + 2 if server_dedup else 2,),
         torch.int32,
         output_sh.device,
     )

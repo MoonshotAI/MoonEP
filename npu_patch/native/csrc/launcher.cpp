@@ -5,6 +5,26 @@
 
 #include "ascend_moonep/kernels/launch.h"
 #include "csrc/common/check.h"
+#include "ascend_moonep/kernels/arch_config.h"
+
+bool A3ServerAvailable() {
+#if defined(ASCEND_MOONEP_ARCH_A3)
+    return true;
+#else
+    return false;
+#endif
+}
+
+void CheckA3ServerShape(int64_t S, int64_t K, int64_t R, int64_t num_sms) {
+    TORCH_CHECK(S > 0 && (K == 8 || K == 16) && R > 0 && R <= 1024 &&
+                R % ascend_moonep::kServerRanksPerDomain == 0,
+                "A3 MTE server dedup requires positive S, K=8/16 and complete domains with R<=1024");
+    TORCH_CHECK(num_sms == 32, "A3 MTE server dedup uses exactly 32 AIVs");
+    // Check before multiplying. Combine SplitRange uses ceil partitioning in
+    // signed int32; allow room for the rounded end of its last core.
+    TORCH_CHECK(S <= ((int64_t{1} << 31) - 32) / K / R,
+                "A3 MTE server dedup encoded destination/partition exceeds signed int32");
+}
 
 namespace {
 
@@ -38,7 +58,7 @@ void LaunchMoonEPCombineKernel(
     torch::Tensor dup_counts,
     torch::Tensor hidden_sk_out,
     torch::Tensor route_weights_sk_out,
-    const ascend_moonep::MoonEPCombineTilingData& tiling) {
+    const ascend_moonep::MoonEPCombineTilingData& tiling, bool server_dedup) {
     aclrtStream stream = GetCurrentAclStream();
     moonep_combine_kernel_do(
         stream,
@@ -51,7 +71,7 @@ void LaunchMoonEPCombineKernel(
         BytePtr(hidden_sk_out.data_ptr()),
         BytePtr(route_weights_sk_out.data_ptr()),
         reinterpret_cast<uint8_t*>(
-            const_cast<ascend_moonep::MoonEPCombineTilingData*>(&tiling)));
+            const_cast<ascend_moonep::MoonEPCombineTilingData*>(&tiling)), server_dedup);
 }
 
 void LaunchMoonEPDispatchKernel(
