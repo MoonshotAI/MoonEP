@@ -29,7 +29,7 @@ def generate_topk_routing(S, K, E, R, bias_ratio, dev, seed, rank=0):
         ks = torch.arange(K, device=dev)
         target_rank = (toks[:, None] + ks[None, :]) % R
         target_local = ((toks[:, None] // R) + ks[None, :]) % epn
-        perm = torch.randperm(epn, device=dev, generator=g_local)
+        perm = torch.randperm(epn, device=dev, generator=g_shared)
         topk = (target_rank * epn + perm[target_local]).to(torch.int32)
     else:
         logits = torch.exp(torch.normal(
