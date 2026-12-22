@@ -484,6 +484,7 @@ class Buffer:
         self.enable_pdl = enable_pdl
         self._comm_stream: torch.cuda.Stream | None = None
         self._destroyed = False
+        self._plan_owner_token = object()
         self._ctx = _create_context(
             S, H, K, E, num_ep_ranks,
             num_sms=num_sms,
@@ -589,6 +590,69 @@ class Buffer:
         for t in tensors:
             if t is not None:
                 t.record_stream(stream)
+
+    @staticmethod
+    def _plan_context_signature(
+        ctx: dict,
+    ) -> tuple[int, int, int, int, int, int, int]:
+        return (
+            int(ctx['N']),
+            int(ctx['R']),
+            int(ctx['E']),
+            int(ctx['S']),
+            int(ctx['NvS']),
+            int(ctx['K']),
+            int(ctx['token_padding']),
+        )
+
+    def _validate_plan(
+        self,
+        ctx: dict,
+        plan: MoonEPCommPlan | None,
+        method_name: str,
+    ) -> None:
+        if not isinstance(plan, MoonEPCommPlan):
+            raise TypeError(
+                f"Buffer.{method_name}: plan must be a MoonEPCommPlan, "
+                f"got {type(plan).__name__}"
+            )
+        owner_token = getattr(self, "_plan_owner_token", None)
+        if plan._owner_token is None or plan._context_signature is None:
+            raise ValueError(
+                f"Buffer.{method_name}: plan has no live Buffer ownership; "
+                "pass a MoonEPCommPlan produced by this Buffer"
+            )
+        if owner_token is None or plan._owner_token is not owner_token:
+            raise ValueError(
+                f"Buffer.{method_name}: plan belongs to a different Buffer "
+                "context and cannot be reused across Buffers"
+            )
+        expected_sig = self._plan_context_signature(ctx)
+        if plan._context_signature != expected_sig:
+            raise ValueError(
+                f"Buffer.{method_name}: plan context signature "
+                f"{plan._context_signature} does not match this Buffer's "
+                f"context signature {expected_sig}"
+            )
+        expected_dims = (
+            int(ctx['N']),
+            int(ctx['R']),
+            int(ctx['E']),
+            int(ctx['NvS']),
+            int(ctx['K']),
+        )
+        plan_dims = (
+            int(plan.N),
+            int(plan.R),
+            int(plan.E),
+            int(plan.NvS),
+            int(plan.K),
+        )
+        if plan_dims != expected_dims:
+            raise ValueError(
+                f"Buffer.{method_name}: plan dimensions (N, R, E, NvS, K)="
+                f"{plan_dims} do not match this Buffer's {expected_dims}"
+            )
 
     @staticmethod
     def _plan_runtime_tensors(plan: MoonEPCommPlan):
@@ -780,12 +844,16 @@ class Buffer:
             assert topk_flat.dtype == torch.int32 and topk_flat.numel() == int(ctx['N'])
             assert tokens_per_expert.dtype == torch.int32
             assert tokens_per_expert.numel() == int(ctx['E']) and tokens_per_expert.is_contiguous()
-            plan, cu_seqlens = allocate_planning_outputs(ctx)
+            plan, cu_seqlens = allocate_planning_outputs(
+                ctx,
+                owner_token=self._plan_owner_token,
+                context_signature=self._plan_context_signature(ctx),
+            )
             planning_args = (topk_flat, tokens_per_expert, cu_seqlens)
         else:
             cu_seqlens = None
             planning_args = None
-            assert isinstance(plan, MoonEPCommPlan)
+            self._validate_plan(ctx, plan, "dispatch")
 
         if zero_copy:
             hidden_nvsh = ctx['hidden_buf_local']
@@ -899,7 +967,7 @@ class Buffer:
         """
         ctx = self._require_ctx()
 
-        assert isinstance(plan, MoonEPCommPlan), "Buffer.prefetch_weight: plan is required"
+        self._validate_plan(ctx, plan, "prefetch_weight")
         R = int(ctx['R'])
         epn = int(ctx['E']) // R
         local_weights = (local_gate_weight, local_up_weight, local_down_weight)
@@ -1032,7 +1100,7 @@ class Buffer:
         """
         ctx = self._require_ctx()
 
-        assert isinstance(plan, MoonEPCommPlan), "Buffer.combine: plan is required"
+        self._validate_plan(ctx, plan, "combine")
 
         assert hidden_nvsh is not None
         assert hidden_nvsh.dtype == torch.bfloat16
@@ -1169,7 +1237,7 @@ class Buffer:
         )
         assert all(t is not None for t in (*local_grads, *reduce_buffers)), \
             "reduce_grad tensors must be provided together"
-        assert isinstance(plan, MoonEPCommPlan), "Buffer.reduce_grad: plan is required"
+        self._validate_plan(ctx, plan, "reduce_grad")
         for local, pool in zip(local_grads, reduce_buffers, strict=True):
             assert local.dtype == torch.float32 and local.is_contiguous()
             assert local.ndim == 3 and int(local.shape[0]) == epn
