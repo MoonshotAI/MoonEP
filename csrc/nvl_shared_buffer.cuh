@@ -15,28 +15,60 @@
 #include <c10/cuda/CUDAGuard.h>
 
 #ifndef CUCHECK
-#define CUCHECK(cmd) do {                                      \
-    CUresult err = cmd;                                            \
+#define CUCHECK(cmd) do {                                          \
+    CUresult err = (cmd);                                          \
     if (err != CUDA_SUCCESS) {                                     \
-        const char *errStr;                                        \
+        const char *errName = nullptr;                             \
+        const char *errStr = nullptr;                              \
+        cuGetErrorName(err, &errName);                             \
         cuGetErrorString(err, &errStr);                            \
-        fprintf(stderr, "Failed: CUDA error %s:%d '%s'\n",        \
-            __FILE__, __LINE__, errStr);                           \
-        exit(EXIT_FAILURE);                                        \
+        TORCH_CHECK(                                               \
+            false,                                                 \
+            "CUDA driver call `", #cmd, "` failed at ",            \
+            __FILE__, ":", __LINE__, " (",                         \
+            (errName ? errName : "UNKNOWN"), " = ",                \
+            static_cast<int>(err), "): ",                          \
+            (errStr ? errStr : "unknown error"));                  \
     }                                                              \
 } while(0)
 #endif
 
 #ifndef CUDACHECK
-#define CUDACHECK(cmd) do {                                    \
-    cudaError_t err = cmd;                                         \
+#define CUDACHECK(cmd) do {                                        \
+    cudaError_t err = (cmd);                                       \
     if (err != cudaSuccess) {                                      \
-        fprintf(stderr, "Failed: CUDA error %s:%d '%s'\n",        \
-            __FILE__, __LINE__, cudaGetErrorString(err));          \
-        exit(EXIT_FAILURE);                                        \
+        const char *errName = cudaGetErrorName(err);               \
+        const char *errStr = cudaGetErrorString(err);              \
+        TORCH_CHECK(                                               \
+            false,                                                 \
+            "CUDA runtime call `", #cmd, "` failed at ",           \
+            __FILE__, ":", __LINE__, " (",                         \
+            (errName ? errName : "UNKNOWN"), " = ",                \
+            static_cast<int>(err), "): ",                          \
+            (errStr ? errStr : "unknown error"));                  \
     }                                                              \
 } while(0)
 #endif
+
+namespace {
+template <typename Fn>
+struct NvlScopeGuard {
+    Fn fn;
+    bool active = true;
+    explicit NvlScopeGuard(Fn f) : fn(std::move(f)) {}
+    ~NvlScopeGuard() noexcept {
+        if (active) fn();
+    }
+    void dismiss() noexcept { active = false; }
+    NvlScopeGuard(const NvlScopeGuard &) = delete;
+    NvlScopeGuard &operator=(const NvlScopeGuard &) = delete;
+};
+
+template <typename Fn>
+NvlScopeGuard<Fn> make_nvl_scope_guard(Fn fn) {
+    return NvlScopeGuard<Fn>(std::move(fn));
+}
+}  // namespace
 
 static inline bool nvl_fabric_supported() {
     int device_id;
@@ -240,10 +272,20 @@ inline std::tuple<at::Tensor, at::Tensor, int64_t> nvl_dist_alloc(
 
     CUmemGenericAllocationHandle mem_handle;
     CUCHECK(cuMemCreate(&mem_handle, allocated_size, &prop, 0));
+    auto mem_guard = make_nvl_scope_guard([mem_handle]() noexcept {
+        cuMemRelease(mem_handle);
+    });
 
     CUdeviceptr dptr;
     CUCHECK(cuMemAddressReserve(&dptr, allocated_size, 0, 0, 0));
+    auto va_guard = make_nvl_scope_guard([dptr, allocated_size]() noexcept {
+        cuMemAddressFree(dptr, allocated_size);
+    });
+
     CUCHECK(cuMemMap(dptr, allocated_size, 0, mem_handle, 0));
+    auto map_guard = make_nvl_scope_guard([dptr, allocated_size]() noexcept {
+        cuMemUnmap(dptr, allocated_size);
+    });
 
     CUmemAccessDesc access_desc = {};
     access_desc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
@@ -251,16 +293,22 @@ inline std::tuple<at::Tensor, at::Tensor, int64_t> nvl_dist_alloc(
     access_desc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
     CUCHECK(cuMemSetAccess(dptr, allocated_size, &access_desc, 1));
 
+    // Construct keepalive before exporting the shareable handle so any failure
+    // during tensor creation cannot leak an exported POSIX fd, and any failure
+    // during export unwinds both keepalive (unicast map + VA) and mem_handle.
+    auto keepalive = make_vmm_tensor(
+        reinterpret_cast<void *>(dptr), nbytes, allocated_size,
+        device_id, chunk_shape, dtype);
+    map_guard.dismiss();
+    va_guard.dismiss();
+
     // Export for other processes to import. Do not release mem_handle: keep the
     // owned generic handle for multicast BindMem. The caller is responsible for
     // nvl_release_mem_handle. The physical memory is referenced by the unicast
     // map (keepalive) and (optionally) multicast; it is only truly freed after
     // all unmaps once the handle is released.
     auto shareable = nvl_export_shareable(mem_handle, use_fabric);
-
-    auto keepalive = make_vmm_tensor(
-        reinterpret_cast<void *>(dptr), nbytes, allocated_size,
-        device_id, chunk_shape, dtype);
+    mem_guard.dismiss();
 
     return {std::move(keepalive), std::move(shareable),
             static_cast<int64_t>(mem_handle)};
@@ -304,13 +352,25 @@ inline at::Tensor nvl_dist_map(
 
     CUdeviceptr dptr;
     CUCHECK(cuMemAddressReserve(&dptr, total_allocated_size, 0, 0, 0));
+    int64_t mapped_chunks = 0;
+    auto va_guard = make_nvl_scope_guard(
+        [dptr, chunk_allocated_size, total_allocated_size, &mapped_chunks]() noexcept {
+            for (int64_t j = 0; j < mapped_chunks; j++) {
+                cuMemUnmap(dptr + j * chunk_allocated_size, chunk_allocated_size);
+            }
+            cuMemAddressFree(dptr, total_allocated_size);
+        });
 
     for (int64_t i = 0; i < world_size; i++) {
         CUmemGenericAllocationHandle mem_handle =
             nvl_import_shareable(shareables, i, use_fabric);
+        auto handle_guard = make_nvl_scope_guard([mem_handle]() noexcept {
+            cuMemRelease(mem_handle);
+        });
 
         CUdeviceptr chunk_va = dptr + i * chunk_allocated_size;
         CUCHECK(cuMemMap(chunk_va, chunk_allocated_size, 0, mem_handle, 0));
+        mapped_chunks = i + 1;
 
         // All chunks get RW access for dispatch writes
         CUmemAccessDesc access = {};
@@ -319,6 +379,7 @@ inline at::Tensor nvl_dist_map(
         access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
         CUCHECK(cuMemSetAccess(chunk_va, chunk_allocated_size, &access, 1));
 
+        handle_guard.dismiss();
         CUCHECK(cuMemRelease(mem_handle));
     }
 
@@ -346,6 +407,7 @@ inline at::Tensor nvl_dist_map(
             c10::Device(c10::kCUDA, device_id)),
         /*allocator=*/nullptr,
         /*resizable=*/false);
+    va_guard.dismiss();
 
     auto impl = c10::make_intrusive<at::TensorImpl>(
         std::move(storage),
@@ -446,8 +508,12 @@ inline std::tuple<int64_t, at::Tensor> nvl_multicast_create(
 
     CUmemGenericAllocationHandle mc_handle;
     CUCHECK(cuMulticastCreate(&mc_handle, &prop));
+    auto mc_guard = make_nvl_scope_guard([mc_handle]() noexcept {
+        cuMemRelease(mc_handle);
+    });
 
     auto shareable = nvl_export_shareable(mc_handle, use_fabric);
+    mc_guard.dismiss();
     return {static_cast<int64_t>(mc_handle), std::move(shareable)};
 }
 
@@ -506,7 +572,13 @@ inline at::Tensor nvl_multicast_bind_map(
     // cuMemAddressReserve as invalid argument).
     CUdeviceptr mc_va;
     CUCHECK(cuMemAddressReserve(&mc_va, size, 0, 0, 0));
+    auto va_guard = make_nvl_scope_guard([mc_va, size]() noexcept {
+        cuMemAddressFree(mc_va, size);
+    });
     CUCHECK(cuMemMap(mc_va, size, 0, mc_handle, 0));
+    auto map_guard = make_nvl_scope_guard([mc_va, size]() noexcept {
+        cuMemUnmap(mc_va, size);
+    });
 
     CUmemAccessDesc access = {};
     access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
@@ -534,6 +606,8 @@ inline at::Tensor nvl_multicast_bind_map(
             c10::Device(c10::kCUDA, device_id)),
         /*allocator=*/nullptr,
         /*resizable=*/false);
+    map_guard.dismiss();
+    va_guard.dismiss();
 
     auto impl = c10::make_intrusive<at::TensorImpl>(
         std::move(storage),
