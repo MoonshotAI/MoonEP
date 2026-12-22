@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <tuple>
+#include <unistd.h>
 #include <vector>
 
 #include <cuda.h>
@@ -13,6 +14,29 @@
 
 #include <ATen/ATen.h>
 #include <c10/cuda/CUDAGuard.h>
+
+static inline const char *nvl_cu_error_string(CUresult err) {
+    const char *err_str = nullptr;
+    if (cuGetErrorString(err, &err_str) != CUDA_SUCCESS || err_str == nullptr) {
+        return "unknown CUDA driver error";
+    }
+    return err_str;
+}
+
+static inline void nvl_throw_cu_error(
+    CUresult err, const char *op, size_t nbytes, int device_id
+) {
+    if (err == CUDA_ERROR_OUT_OF_MEMORY) {
+        TORCH_CHECK_WITH(
+            OutOfMemoryError, false,
+            op, " failed to allocate ", nbytes, " bytes on device ", device_id,
+            ": ", nvl_cu_error_string(err), " (CUresult=", static_cast<int>(err), ")");
+    }
+    TORCH_CHECK(
+        false,
+        op, " failed for ", nbytes, " bytes on device ", device_id,
+        ": ", nvl_cu_error_string(err), " (CUresult=", static_cast<int>(err), ")");
+}
 
 #ifndef CUCHECK
 #define CUCHECK(cmd) do {                                      \
@@ -123,21 +147,49 @@ static inline at::Tensor make_vmm_tensor(
     size_t allocated_size,
     int device_id,
     const std::vector<int64_t> &shape,
-    at::ScalarType dtype
+    at::ScalarType dtype,
+    bool sync_device_on_release
 ) {
-    auto deleter = [device_id, ptr, allocated_size](void *p) {
+    auto deleter = [device_id, ptr, allocated_size, sync_device_on_release](void *p) {
         if (!p) return;
         c10::cuda::CUDAGuard guard(device_id);
-        cudaStreamSynchronize(c10::cuda::getCurrentCUDAStream().stream());
+        if (sync_device_on_release) {
+            // ExpertPool.local views can outlive the pool and run on any stream.
+            // PyTorch's caching allocator does not track this custom DataPtr.
+            cudaError_t status = cudaDeviceSynchronize();
+            if (status != cudaSuccess) {
+                fprintf(stderr, "MoonEP: keeping expert pool mapped on device %d: %s\n",
+                        device_id, cudaGetErrorString(status));
+                return;
+            }
+        } else {
+            cudaStreamSynchronize(c10::cuda::getCurrentCUDAStream().stream());
+        }
         cuMemUnmap(reinterpret_cast<CUdeviceptr>(ptr), allocated_size);
         cuMemAddressFree(reinterpret_cast<CUdeviceptr>(ptr), allocated_size);
     };
 
+    struct VmmMappingGuard {
+        CUdeviceptr dptr;
+        size_t size;
+        ~VmmMappingGuard() {
+            if (dptr) {
+                cuMemUnmap(dptr, size);
+                cuMemAddressFree(dptr, size);
+            }
+        }
+        void release() { dptr = 0; }
+    };
+
+    VmmMappingGuard mapping_guard{reinterpret_cast<CUdeviceptr>(ptr), allocated_size};
+    auto data_ptr = at::InefficientStdFunctionContext::makeDataPtr(
+        ptr, std::move(deleter), c10::Device(c10::kCUDA, device_id));
+    mapping_guard.release();
+
     auto storage = c10::Storage(
         c10::Storage::use_byte_size_t(),
         static_cast<int64_t>(nbytes),
-        at::InefficientStdFunctionContext::makeDataPtr(
-            ptr, std::move(deleter), c10::Device(c10::kCUDA, device_id)),
+        std::move(data_ptr),
         /*allocator=*/nullptr,
         /*resizable=*/false);
 
@@ -160,16 +212,24 @@ static inline at::Tensor nvl_export_shareable(
 ) {
     if (use_fabric) {
         CUmemFabricHandle fabric = {};
-        CUCHECK(cuMemExportToShareableHandle(
-            &fabric, handle, CU_MEM_HANDLE_TYPE_FABRIC, 0));
+        CUresult err = cuMemExportToShareableHandle(
+            &fabric, handle, CU_MEM_HANDLE_TYPE_FABRIC, 0);
+        TORCH_CHECK(
+            err == CUDA_SUCCESS,
+            "cuMemExportToShareableHandle(FABRIC) failed: ",
+            nvl_cu_error_string(err), " (CUresult=", static_cast<int>(err), ")");
         auto out = at::empty({kFabricHandleBytes},
                              at::TensorOptions().dtype(at::kByte));
         std::memcpy(out.data_ptr(), fabric.data, sizeof(fabric.data));
         return out;
     }
     int fd = -1;
-    CUCHECK(cuMemExportToShareableHandle(
-        &fd, handle, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0));
+    CUresult err = cuMemExportToShareableHandle(
+        &fd, handle, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0);
+    TORCH_CHECK(
+        err == CUDA_SUCCESS,
+        "cuMemExportToShareableHandle(POSIX_FD) failed: ",
+        nvl_cu_error_string(err), " (CUresult=", static_cast<int>(err), ")");
     TORCH_CHECK(fd >= 0, "cuMemExportToShareableHandle returned invalid fd");
     return at::scalar_tensor(fd, at::TensorOptions().dtype(at::kLong));
 }
@@ -217,17 +277,16 @@ static inline CUmemGenericAllocationHandle nvl_import_shareable(
 }
 
 // Returns (keepalive VA tensor, shareable handle, owned mem handle as int64).
-// The owned mem handle is not released here (kept for multicast cuMulticastBindMem);
-// the caller must call nvl_release_mem_handle when done (buffers that do not need
-// multicast release it immediately, matching the old behavior; buffers that need
-// multicast release it after bind).
-// The shareable handle is what peers import: an int64 scalar tensor holding an
-// fd the caller must close once all peers have imported it, or a uint8[64]
+// The caller must call nvl_release_mem_handle when done. The physical memory
+// stays alive via the keepalive mapping and any imported compute aliases.
+// The shareable handle is what peers or local aliases import: an int64 scalar
+// tensor holding a POSIX fd the caller must close when done, or a uint8[64]
 // fabric handle that needs no cleanup.
 inline std::tuple<at::Tensor, at::Tensor, int64_t> nvl_dist_alloc(
     const std::vector<int64_t> &chunk_shape,
     at::ScalarType dtype,
-    bool use_fabric
+    bool use_fabric,
+    bool rdma_capable
 ) {
     auto [nbytes, allocated_size, device_id] =
         nvl_prepare(chunk_shape, dtype, use_fabric);
@@ -238,29 +297,94 @@ inline std::tuple<at::Tensor, at::Tensor, int64_t> nvl_dist_alloc(
     prop.location.id = device_id;
     prop.requestedHandleTypes = nvl_handle_type(use_fabric);
 
-    CUmemGenericAllocationHandle mem_handle;
-    CUCHECK(cuMemCreate(&mem_handle, allocated_size, &prop, 0));
+    size_t alignment = 0;
+    // NCCL window registration can export POSIX fd or fabric handles regardless
+    // of which shareable type the caller exports for its local compute alias.
+    if (rdma_capable) {
+        prop.requestedHandleTypes = static_cast<CUmemAllocationHandleType>(
+            prop.requestedHandleTypes | CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR);
+        if (!use_fabric && nvl_fabric_supported()) {
+            prop.requestedHandleTypes = static_cast<CUmemAllocationHandleType>(
+                prop.requestedHandleTypes | CU_MEM_HANDLE_TYPE_FABRIC);
+        }
+        int supported = 0;
+        CUresult attr_err = cuDeviceGetAttribute(&supported,
+            CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED, device_id);
+        if (attr_err != CUDA_SUCCESS) {
+            nvl_throw_cu_error(attr_err, "cuDeviceGetAttribute", nbytes, device_id);
+        }
+        prop.allocFlags.gpuDirectRDMACapable = supported != 0;
+        CUresult gran_err = cuMemGetAllocationGranularity(
+            &alignment, &prop, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED);
+        if (gran_err != CUDA_SUCCESS) {
+            nvl_throw_cu_error(gran_err, "cuMemGetAllocationGranularity", nbytes, device_id);
+        }
+        alignment = std::max(alignment, nvl_granularity_max(device_id));
+        allocated_size = (nbytes + alignment - 1) / alignment * alignment;
+    }
 
-    CUdeviceptr dptr;
-    CUCHECK(cuMemAddressReserve(&dptr, allocated_size, 0, 0, 0));
-    CUCHECK(cuMemMap(dptr, allocated_size, 0, mem_handle, 0));
+    CUmemGenericAllocationHandle mem_handle;
+    CUresult err = cuMemCreate(&mem_handle, allocated_size, &prop, 0);
+    if (err != CUDA_SUCCESS) {
+        nvl_throw_cu_error(err, "cuMemCreate", allocated_size, device_id);
+    }
+
+    CUdeviceptr dptr = 0;
+    err = cuMemAddressReserve(&dptr, allocated_size, alignment, 0, 0);
+    if (err != CUDA_SUCCESS) {
+        cuMemRelease(mem_handle);
+        nvl_throw_cu_error(err, "cuMemAddressReserve", allocated_size, device_id);
+    }
+    err = cuMemMap(dptr, allocated_size, 0, mem_handle, 0);
+    if (err != CUDA_SUCCESS) {
+        cuMemAddressFree(dptr, allocated_size);
+        cuMemRelease(mem_handle);
+        nvl_throw_cu_error(err, "cuMemMap", allocated_size, device_id);
+    }
 
     CUmemAccessDesc access_desc = {};
     access_desc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
     access_desc.location.id = device_id;
     access_desc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    CUCHECK(cuMemSetAccess(dptr, allocated_size, &access_desc, 1));
+    err = cuMemSetAccess(dptr, allocated_size, &access_desc, 1);
+    if (err != CUDA_SUCCESS) {
+        cuMemUnmap(dptr, allocated_size);
+        cuMemAddressFree(dptr, allocated_size);
+        cuMemRelease(mem_handle);
+        nvl_throw_cu_error(err, "cuMemSetAccess", allocated_size, device_id);
+    }
 
-    // Export for other processes to import. Do not release mem_handle: keep the
-    // owned generic handle for multicast BindMem. The caller is responsible for
-    // nvl_release_mem_handle. The physical memory is referenced by the unicast
-    // map (keepalive) and (optionally) multicast; it is only truly freed after
-    // all unmaps once the handle is released.
-    auto shareable = nvl_export_shareable(mem_handle, use_fabric);
+    at::Tensor shareable;
+    try {
+        // Export for other processes to import. Do not release mem_handle: keep the
+        // owned generic handle for multicast BindMem. The caller is responsible for
+        // nvl_release_mem_handle. The physical memory is referenced by the unicast
+        // map (keepalive) and (optionally) multicast; it is only truly freed after
+        // all unmaps once the handle is released.
+        shareable = nvl_export_shareable(mem_handle, use_fabric);
+    } catch (...) {
+        cuMemUnmap(dptr, allocated_size);
+        cuMemAddressFree(dptr, allocated_size);
+        cuMemRelease(mem_handle);
+        throw;
+    }
 
-    auto keepalive = make_vmm_tensor(
-        reinterpret_cast<void *>(dptr), nbytes, allocated_size,
-        device_id, chunk_shape, dtype);
+    // make_vmm_tensor takes sole ownership of (dptr, allocated_size) on entry.
+    at::Tensor keepalive;
+    try {
+        keepalive = make_vmm_tensor(
+            reinterpret_cast<void *>(dptr), rdma_capable ? allocated_size : nbytes,
+            allocated_size, device_id, chunk_shape, dtype, /*sync_device_on_release=*/rdma_capable);
+    } catch (...) {
+        if (!use_fabric && shareable.defined()) {
+            int fd = static_cast<int>(shareable.item<int64_t>());
+            if (fd >= 0) {
+                close(fd);
+            }
+        }
+        cuMemRelease(mem_handle);
+        throw;
+    }
 
     return {std::move(keepalive), std::move(shareable),
             static_cast<int64_t>(mem_handle)};
@@ -352,193 +476,5 @@ inline at::Tensor nvl_dist_map(
         c10::DispatchKeySet(c10::DispatchKey::CUDA),
         c10::scalarTypeToTypeMeta(dtype));
     impl->set_sizes_contiguous(full_shape);
-    return at::Tensor(std::move(impl));
-}
-
-// ============================================================
-// Multicast (NVSwitch SHARP) — register once, hold persistently
-// ============================================================
-//
-// Adds a multicast mapping on top of an already-allocated NVLink chunk (each
-// rank's own cuMemCreate physical memory): bind every rank's chunk physical
-// memory to the same multicast object, then map a multicast VA. A single
-// multimem.st write to the multicast VA is fanned out by NVSwitch hardware to
-// the corresponding offset of every rank's local physical memory.
-//
-// Uses no extra device memory — it only adds one more VA mapping over the
-// existing chunk physical memory. Lifetime: the caller (MoonEP Buffer) holds
-// the returned mc VA tensor, same lifetime as meta_buf; the mc VA tensor's
-// deleter releases the multicast handle after unmap/free of the VA.
-//
-// Registration must follow the Python-side coordination order (separated by
-// dist.barrier, otherwise bind fails with CUDA_ERROR_ILLEGAL_STATE or hangs):
-//   root: nvl_multicast_create -> send the exported POSIX fd to other ranks
-//   non-root: nvl_multicast_import
-//   all ranks: nvl_multicast_add_device
-//   --- dist.barrier ---
-//   all ranks: nvl_multicast_bind_map
-//   --- dist.barrier ---
-
-// Whether the device supports multicast.
-static inline bool nvl_multicast_supported() {
-    int device_id;
-    CUDACHECK(cudaGetDevice(&device_id));
-    CUdevice cu_device;
-    CUCHECK(cuDeviceGet(&cu_device, device_id));
-    int supported = 0;
-    CUCHECK(cuDeviceGetAttribute(&supported,
-        CU_DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED, cu_device));
-    return supported != 0;
-}
-
-static inline size_t nvl_multicast_granularity_for(
-    int num_devices, CUmemAllocationHandleType ht
-) {
-    CUmulticastObjectProp prop = {};
-    prop.numDevices = static_cast<unsigned int>(num_devices);
-    prop.size = 0;
-    prop.handleTypes = ht;
-    prop.flags = 0;
-    size_t gran = 0;
-    CUCHECK(cuMulticastGetGranularity(
-        &gran, &prop, CU_MULTICAST_GRANULARITY_RECOMMENDED));
-    return gran;
-}
-
-// Recommended multicast alignment granularity (bytes). Both the addr and size
-// of a bind must be aligned to it. Like nvl_granularity_max, this is the max
-// over every handle type that may be used, so a buffer padded to it stays
-// valid whichever type the process group picks.
-static inline size_t nvl_multicast_granularity(int num_devices) {
-    size_t gran = nvl_multicast_granularity_for(
-        num_devices, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR);
-    if (nvl_fabric_supported()) {
-        gran = std::max(gran, nvl_multicast_granularity_for(
-            num_devices, CU_MEM_HANDLE_TYPE_FABRIC));
-    }
-    return gran;
-}
-
-static inline int64_t get_multicast_granularity(int64_t num_devices) {
-    return static_cast<int64_t>(
-        nvl_multicast_granularity(static_cast<int>(num_devices)));
-}
-
-// root only: create the multicast object and export it for the other ranks.
-// Returns (mc_handle as uint64, shareable handle).
-// mc_handle is a handle value valid within this process; Python holds it and
-// passes it back unchanged to bind_map. The caller passes the shareable handle
-// to the other ranks (closing the fd, if it is one, after all have imported).
-inline std::tuple<int64_t, at::Tensor> nvl_multicast_create(
-    int64_t size_bytes, int64_t num_devices, bool use_fabric
-) {
-    TORCH_CHECK(nvl_multicast_supported(),
-        "Multicast not supported on this device");
-    const size_t gran = nvl_multicast_granularity(static_cast<int>(num_devices));
-    const size_t aligned =
-        (static_cast<size_t>(size_bytes) + gran - 1) / gran * gran;
-
-    CUmulticastObjectProp prop = {};
-    prop.numDevices = static_cast<unsigned int>(num_devices);
-    prop.size = aligned;
-    prop.handleTypes = nvl_handle_type(use_fabric);
-    prop.flags = 0;
-
-    CUmemGenericAllocationHandle mc_handle;
-    CUCHECK(cuMulticastCreate(&mc_handle, &prop));
-
-    auto shareable = nvl_export_shareable(mc_handle, use_fabric);
-    return {static_cast<int64_t>(mc_handle), std::move(shareable)};
-}
-
-// non-root: import the multicast object from the handle sent by root. If it is
-// an fd, the caller may close it once imported.
-inline int64_t nvl_multicast_import(
-    const at::Tensor &shareable, bool use_fabric
-) {
-    auto one = use_fabric ? shareable.view({1, kFabricHandleBytes})
-                          : shareable.view({1});
-    nvl_check_handles(one, 1, use_fabric);
-    return static_cast<int64_t>(nvl_import_shareable(one, 0, use_fabric));
-}
-
-// all ranks: add this rank's device to the multicast group. Must happen before
-// bind, and bind may only happen after all ranks have added (dist.barrier).
-inline void nvl_multicast_add_device(int64_t mc_handle_u64) {
-    int device_id;
-    CUDACHECK(cudaGetDevice(&device_id));
-    CUdevice cu_device;
-    CUCHECK(cuDeviceGet(&cu_device, device_id));
-    CUCHECK(cuMulticastAddDevice(
-        static_cast<CUmemGenericAllocationHandle>(mc_handle_u64), cu_device));
-}
-
-// all ranks: bind this rank's local chunk owned physical memory (the mem
-// handle kept by nvl_dist_alloc) to the multicast object, then reserve a VA
-// for the multicast handle + map + setAccess. Returns an int32 keepalive
-// tensor holding the multicast VA (.data_ptr() is the multimem address). Uses
-// BindMem (owned handle) instead of BindAddr: BindAddr returns invalid
-// argument for IPC-imported VAs on this platform.
-inline at::Tensor nvl_multicast_bind_map(
-    int64_t mc_handle_u64, int64_t owned_mem_handle_u64,
-    int64_t size_bytes, int64_t num_devices
-) {
-    int device_id;
-    CUDACHECK(cudaGetDevice(&device_id));
-    CUmemGenericAllocationHandle mc_handle =
-        static_cast<CUmemGenericAllocationHandle>(mc_handle_u64);
-    CUmemGenericAllocationHandle mem_handle =
-        static_cast<CUmemGenericAllocationHandle>(owned_mem_handle_u64);
-
-    const size_t gran = nvl_multicast_granularity(static_cast<int>(num_devices));
-    TORCH_CHECK(static_cast<size_t>(size_bytes) % gran == 0,
-        "multicast bind size (", size_bytes, ") must be a multiple of multicast "
-        "granularity (", gran, "); pad meta_buf chunk accordingly");
-    const size_t size = static_cast<size_t>(size_bytes);
-
-    // Bind this rank's owned physical allocation to offset 0 of the multicast object.
-    CUCHECK(cuMulticastBindMem(
-        mc_handle, /*mcOffset=*/0, mem_handle, /*memOffset=*/0, size, 0));
-
-    // Reserve a separate VA for the multicast handle and map it. Pass 0 for
-    // alignment (the driver aligns to granularity by default, same as
-    // nvl_dist_alloc/nvl_dist_map; a non-zero alignment is rejected by
-    // cuMemAddressReserve as invalid argument).
-    CUdeviceptr mc_va;
-    CUCHECK(cuMemAddressReserve(&mc_va, size, 0, 0, 0));
-    CUCHECK(cuMemMap(mc_va, size, 0, mc_handle, 0));
-
-    CUmemAccessDesc access = {};
-    access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-    access.location.id = device_id;
-    access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    CUCHECK(cuMemSetAccess(mc_va, size, &access, 1));
-
-    // keepalive: the deleter unmaps + frees the VA, then releases mc_handle.
-    // data_ptr() = multimem address.
-    auto deleter = [device_id, mc_va, size, mc_handle](void* p) {
-        if (!p) return;
-        c10::cuda::CUDAGuard guard(device_id);
-        cudaStreamSynchronize(c10::cuda::getCurrentCUDAStream().stream());
-        cuMemUnmap(mc_va, size);
-        cuMemAddressFree(mc_va, size);
-        cuMemRelease(mc_handle);
-    };
-
-    std::vector<int64_t> shape = {static_cast<int64_t>(size / sizeof(int32_t))};
-    auto storage = c10::Storage(
-        c10::Storage::use_byte_size_t(),
-        static_cast<int64_t>(size),
-        at::InefficientStdFunctionContext::makeDataPtr(
-            reinterpret_cast<void*>(mc_va), std::move(deleter),
-            c10::Device(c10::kCUDA, device_id)),
-        /*allocator=*/nullptr,
-        /*resizable=*/false);
-
-    auto impl = c10::make_intrusive<at::TensorImpl>(
-        std::move(storage),
-        c10::DispatchKeySet(c10::DispatchKey::CUDA),
-        c10::scalarTypeToTypeMeta(at::kInt));
-    impl->set_sizes_contiguous(shape);
     return at::Tensor(std::move(impl));
 }

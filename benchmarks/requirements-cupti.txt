@@ -1,0 +1,3 @@
+cupti-python==13.4.0
+# PM sampling uses CUPTI API 130401 from CUDA 13.4 Update 1.
+nvidia-cuda-cupti==13.4.92

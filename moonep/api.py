@@ -1,14 +1,19 @@
 """
 MoonEP Top-level API.
 
-Notation: S = input tokens per rank, K = routed top-k per token, E = total routed
-experts in the EP group, R = number of EP ranks (EP comm size), epn = E/R local
-experts and prefetch slots per rank, NvS = dispatched token slots per rank (S*K
-real tokens plus per-VM-group padding), H = hidden size, H' = expert FFN
-intermediate size.
+Each of R EP ranks routes S input tokens to K experts per token. E is the
+total number of experts, epn = ceil(E/R) is the number of replica slots per
+rank, H is the hidden size and H' is the expert FFN intermediate size.
+
+By default each rank receives exactly S*K routed rows before padding.
+With custom token_quotas, rank r receives at most q[r] such rows.
+For C = buffer.max_token_quota and p = token_padding, the dispatch output
+capacity on every rank is NvS = align_up(C + 2 * epn * (p - 1), p).
+Only rows [0, cu_seqlens[-1]) belong to the local padded expert groups.
 
 Usage:
-    buffer = Buffer(S, H, K, E, num_ep_ranks, num_sms=None, token_padding=128)
+    buffer = Buffer(S, H, K, E, num_ep_ranks,
+                    weight=ExpertSpec.from_tensors(local_gate_weight, local_up_weight, local_down_weight), grad=ExpertSpec(torch.float32))
 
     # dispatch fwd
     hidden_nvsh, route_weights_nvs, cu_seqlens, plan = buffer.dispatch(
@@ -50,31 +55,39 @@ Usage:
     buffer.destroy()
 """
 
+from collections.abc import Sequence
+from contextlib import nullcontext, suppress
 import logging
-import os
 import warnings
 
 import torch
 import torch.distributed as dist
 
+from . import mxfp8
+from ._handle import MoonEPHandle
+from ._launch_order import LaunchOrder
+
 from .buffer import (
-    create_nvl_dist_tensor,
-    create_nvl_dist_multicast_tensor,
-    pad_dim0_for_alignment,
-    get_vmm_granularity,
-    get_multicast_granularity,
+    ExpertPool,
+    _collective_setup,
+    _require_nccl_group,
 )
-from .constants import DEDUP_BUILDER_WARPS
-from .planning import MoonEPCommPlan, allocate_planning_outputs, launch_planning
+from .expert_layout import ExpertLayout, ExpertSpec, _expert_range
+from .constants import DEFAULT_COMM_SMS, KIDX_BITS, MAX_PLANNING_EXPERTS
+from .planning import (
+    MoonEPCommPlan,
+    allocate_planning_outputs,
+    launch_planning,
+)
 from .inter_rank_sync import launch_inter_rank_sync
-from .dispatch import launch_dispatch
+from .dispatch import NvlinkDispatch
 from .dispatch_epilogue import launch_dispatch_epilogue
-from .combine import launch_combine
+from .combine import prepare_combine
 from .combine_prologue import launch_combine_prologue
-from .prefetch import _ELEM_TYPES, launch_prefetch
-from .grad_reduce import launch_grad_reduce
+from .transport import CommTransport, CommWindow, WindowTensor, _validate_num_contexts
 
 logger = logging.getLogger(__name__)
+_META_REGION_ALIGN = 128
 
 
 def _align_up(x: int, alignment: int) -> int:
@@ -82,119 +95,203 @@ def _align_up(x: int, alignment: int) -> int:
     return ((x + alignment - 1) // alignment) * alignment
 
 
-def _validate_rank_strided_pool(pool: torch.Tensor) -> int:
-    """Validate a CUDA pool with contiguous rank payloads and optional gaps."""
-    assert pool.is_cuda and pool.ndim >= 2 and pool.shape[0] > 0
-    assert pool[0].is_contiguous(), "pools must be contiguous within each rank"
-    rank_numel = pool[0].numel()
-    rank_stride = int(pool.stride(0))
-    assert rank_numel > 0 and rank_stride >= rank_numel, "rank payloads must not overlap"
-    stride_bytes = rank_stride * pool.element_size()
-    assert stride_bytes % 16 == 0 and 0 < stride_bytes < (1 << 40)
-    assert pool.data_ptr() % 16 == 0, "pools must be 16-byte aligned"
-    end = pool.storage_offset() + (pool.shape[0] - 1) * rank_stride + rank_numel
-    assert end * pool.element_size() <= pool.untyped_storage().nbytes()
-    return rank_stride
+def _drain_failed_launch(stream, origin):
+    """Keep inputs live until pending work finishes, or rejoin the capture."""
+    if not torch.cuda.is_current_stream_capturing():
+        try:
+            stream.synchronize()
+            return
+        except RuntimeError:
+            pass
+    if stream != origin:
+        with suppress(RuntimeError):
+            origin.wait_stream(stream)
 
 
-def _num_sms_dedup_from_env(max_sms: int) -> int:
-    """Resolve the local epilogue/prologue SM count.
-
-    ``MOONEP_NUM_SMS_DEDUP`` is intentionally an environment override rather
-    than a Buffer argument so benchmark jobs can sweep it without touching the
-    public API surface.
-    """
-    raw = os.environ.get("MOONEP_NUM_SMS_DEDUP")
-    if raw is None or raw == "":
-        return max_sms
-    try:
-        value = int(raw)
-    except ValueError as exc:
-        raise ValueError(
-            f"MOONEP_NUM_SMS_DEDUP must be an integer in [1, {max_sms}], got {raw!r}"
-        ) from exc
-    if not (1 <= value <= max_sms):
-        raise ValueError(
-            f"MOONEP_NUM_SMS_DEDUP must be in [1, {max_sms}], got {value}"
-        )
-    return value
-
-
-def _log_context_buffer_size(ctx: dict) -> None:
-    def tensor_nbytes(tensor: torch.Tensor) -> int:
-        return int(tensor.numel()) * int(tensor.element_size())
-
-    def format_nbytes(nbytes: int) -> str:
-        if nbytes >= 1 << 30:
-            return f"{nbytes / (1 << 30):.2f} GiB"
-        if nbytes >= 1 << 20:
-            return f"{nbytes / (1 << 20):.2f} MiB"
-        if nbytes >= 1 << 10:
-            return f"{nbytes / (1 << 10):.2f} KiB"
-        return f"{nbytes} B"
-
-    if int(ctx['rank']) != 0:
+def _log_context_buffer_size(ctx: dict, windows: set[CommWindow]) -> None:
+    if ctx['rank'] != 0 or not logger.isEnabledFor(logging.INFO):
         return
 
-    R = int(ctx['R'])
-    hidden_mapped_bytes = tensor_nbytes(ctx['hidden_buf'])
-    meta_mapped_bytes = tensor_nbytes(ctx['meta_buf'])
-    hidden_chunk_bytes = hidden_mapped_bytes // R
-    meta_chunk_bytes = meta_mapped_bytes // R
-    local_temp_bytes = sum(
-        tensor_nbytes(ctx[name])
-        for name in (
-            'alloc',
-            'group_tokens',
-            'z',
-            'local_hist',
-            'grid_sync_bar',
-            'primary_packed',
-            'kmask',
-            'kidx_to_loff',
-            'builder_bar',
-        )
-    )
+    def cuda_storages(values):
+        return {t.untyped_storage() for t in values if isinstance(t, torch.Tensor) and t.is_cuda}
 
-    total_buffer_bytes = hidden_chunk_bytes + meta_chunk_bytes + local_temp_bytes
+    def format_nbytes(nbytes: int) -> str:
+        for unit, size in (("GiB", 1 << 30), ("MiB", 1 << 20), ("KiB", 1 << 10)):
+            if nbytes >= size:
+                return f"{nbytes / size:.2f} {unit} ({nbytes} B)"
+        return f"{nbytes} B"
 
+    rdma = ctx['rdma'] is not None
     log_lines = [
-        "MoonEP comm buffer sizes:",
+        f"MoonEP comm buffer sizes: {'RDMA' if rdma else 'NVLink'}, rank 0, after Buffer construction",
         "  config                 : "
-        f"R={ctx['R']}, S={ctx['S']}, H={ctx['H']}, E={ctx['E']}, "
-        f"K={ctx['K']}, NvS={ctx['NvS']}, NvS_padded={ctx['NvS_padded']}",
+        f"R={ctx['R']}, S={ctx['S']}, H={ctx['H']}, E={ctx['num_experts']}, "
+        f"K={ctx['K']}, NvS={ctx['NvS']}",
         "  sm_count               : "
         f"num_sms={ctx['num_sms']}, num_sms_dedup={ctx['num_sms_dedup']}",
-        f"  hidden_buffer_size     : {format_nbytes(hidden_chunk_bytes)}",
-        f"  meta_buffer_size       : {format_nbytes(meta_chunk_bytes)}",
-        f"  local_temp_buffer_size : {format_nbytes(local_temp_bytes)}",
-        f"  total_size             : {format_nbytes(total_buffer_bytes)}",
     ]
+
+    def log_size(label, nbytes):
+        log_lines.append(f"  {label:<23}: {format_nbytes(nbytes)}")
+
+    mapped = (ctx['hidden_buf'], ctx['meta_buf'])
+    scratch = cuda_storages(ctx.values()) - cuda_storages(mapped)
+    bindings = dict(ctx['comm_windows'])
+    planner = ctx['planner']
+    owners = [planner, planner.histogram, ctx['prefetch'], ctx['grad_reduce']]
+    if rdma:
+        owners.extend([ctx['rdma_dispatch'], ctx['rdma_combine']])
+        bindings.update({
+            'combine_send': ctx['rdma_combine'].send,
+            'combine_recv': ctx['rdma_combine'].recv,
+        })
+    else:
+        owners.append(ctx['nvlink_dispatch'])
+    bindings['planner_histogram'] = planner.histogram.buffer
+    for owner in owners:
+        if owner is not None:
+            scratch.update(cuda_storages(vars(owner).values()))
+
+    # Buffer construction records its own windows even when the transport is shared.
+    # A single padded backing can serve several tensor views and operator roles.
+    window_roles = {w.backing.untyped_storage(): [] for w in windows}
+    for name, binding in bindings.items():
+        roles = window_roles.get(binding.window.backing.untyped_storage())
+        if roles is not None:
+            roles.append(name)
+    scratch.difference_update(window_roles)
+    comm_bytes = sum(storage.nbytes() for storage in window_roles)
+    log_size("registered_window_size", comm_bytes)
+    for storage, roles in sorted(window_roles.items(), key=lambda item: item[1]):
+        label = ' / '.join(roles) or 'unnamed'
+        if label in ('hidden', 'meta'):
+            label += '_buffer_size'
+        log_size(f"  {label}", storage.nbytes())
+
+    scratch_bytes = sum(storage.nbytes() for storage in scratch)
+    log_size("local_temp_buffer_size", scratch_bytes)
+    log_size("total_size", comm_bytes + scratch_bytes)
+    scope = "Buffer windows + local scratch (excludes ExpertPool and NCCL internal allocations)"
+    log_lines.append(f"  {'scope':<23}: {scope}")
     logger.info("\n".join(log_lines))
 
 
-def _launch_grad_reduces(
-    ctx,
-    experts_to_copy: torch.Tensor,
-    local_grads: tuple[torch.Tensor, ...],
-    reduce_buffers: tuple[torch.Tensor, ...],
-) -> None:
-    rank = int(ctx['rank'])
-    num_sms = int(ctx['num_sms'])
-    for local_grad, reduce_buffer in zip(
-        local_grads, reduce_buffers, strict=True,
-    ):
-        launch_grad_reduce(
-            local_grad,
-            reduce_buffer,
-            experts_to_copy,
-            rank=rank,
-            num_sms=num_sms,
-            meta_buf=ctx['meta_buf'],
-            meta_stride=int(ctx['meta_chunk_padded']),
-            barrier_off=int(ctx['BARRIER_OFF']),
-            grid_sync_bar=ctx['grid_sync_bar'],
+def _sm_budget(num_sms: int | None) -> tuple[int, int]:
+    if num_sms is not None:
+        if not isinstance(num_sms, int) or isinstance(num_sms, bool):
+            raise TypeError(
+                f"num_sms must be an int >= 4, got "
+                f"{type(num_sms).__name__}"
+            )
+        if num_sms < 4:
+            raise ValueError(f"num_sms must be >= 4, got {num_sms}")
+
+    max_sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    if num_sms is None:
+        num_sms = min(DEFAULT_COMM_SMS, max_sms)
+    if num_sms < 4:
+        raise ValueError(
+            f"num_sms ({num_sms}) must be >= 4 (device SM count is {max_sms})"
         )
+    if num_sms > max_sms:
+        raise ValueError(
+            f"num_sms ({num_sms}) must not exceed the device SM count "
+            f"({max_sms})"
+        )
+
+    return num_sms, max_sms
+
+
+def _normalize_token_quotas(
+    token_quotas: Sequence[int] | torch.Tensor | None,
+    R: int,
+    N: int,
+    max_token_quota: int | None = None,
+) -> tuple[tuple[int, ...], int]:
+    """Return the default quotas and the fixed capacity for future dispatches."""
+    int32_max = 2**31 - 1
+    if token_quotas is None:
+        raw = [N] * R
+    elif isinstance(token_quotas, torch.Tensor):
+        if token_quotas.ndim != 1:
+            raise ValueError(
+                f"token_quotas tensor must be 1D of length {R}, got shape {tuple(token_quotas.shape)}"
+            )
+        if token_quotas.dtype == torch.bool or token_quotas.is_floating_point() or token_quotas.is_complex():
+            raise TypeError(
+                f"token_quotas tensor must have an integer dtype, got {token_quotas.dtype}"
+            )
+        raw = token_quotas.detach().cpu().tolist()
+    elif isinstance(token_quotas, Sequence) and not isinstance(token_quotas, (str, bytes, bytearray)):
+        raw = list(token_quotas)
+    else:
+        raise TypeError(
+            f"token_quotas must be a Sequence[int], 1D integer torch.Tensor, or None, "
+            f"got {type(token_quotas).__name__}"
+        )
+
+    if len(raw) != R:
+        raise ValueError(f"token_quotas length ({len(raw)}) must equal num_ep_ranks ({R})")
+
+    parsed: list[int] = []
+    for idx, q in enumerate(raw):
+        if not isinstance(q, int) or isinstance(q, bool):
+            raise TypeError(
+                f"token_quotas[{idx}] must be an int, got {type(q).__name__}"
+            )
+        if q < 0:
+            raise ValueError(f"token_quotas[{idx}] must be non-negative, got {q}")
+        if q > int32_max:
+            raise ValueError(
+                f"token_quotas[{idx}] ({q}) exceeds int32 max ({int32_max})"
+            )
+        parsed.append(q)
+
+    total = sum(parsed)
+    min_total = R * N
+    if total < min_total:
+        raise ValueError(
+            f"sum(token_quotas) ({total}) must be >= R*S*K ({min_total})"
+        )
+    if total > int32_max:
+        raise ValueError(
+            f"sum(token_quotas) ({total}) exceeds int32 max ({int32_max})"
+        )
+    max_quota = max(parsed)
+    if (R - 1) * max_quota > total:
+        raise ValueError(
+            f"token_quotas violates (R - 1) * max(token_quotas) <= sum(token_quotas) "
+            f"({R - 1} * {max_quota} = {(R - 1) * max_quota} > {total} for R={R}; "
+            f"equivalently sum_r(1 - q_r / q_max) <= 1) "
+            f"required to guarantee at most epn redundant experts per rank"
+        )
+    if max_token_quota is None:
+        max_token_quota = max_quota
+    elif not isinstance(max_token_quota, int) or isinstance(max_token_quota, bool):
+        raise TypeError("max_token_quota must be an integer")
+    elif not max_quota <= max_token_quota <= int32_max:
+        raise ValueError(f"max_token_quota must be in [{max_quota}, {int32_max}], got {max_token_quota}")
+    return tuple(parsed), max_token_quota
+
+
+def _check_collective_token_quotas(
+    quotas: tuple[int, ...],
+    capacity: int,
+    group: "dist.ProcessGroup | None",
+) -> None:
+    """Verify all EP ranks agree on the defaults and the communication layout."""
+    world_size = dist.get_world_size(group=group)
+    if world_size <= 1:
+        return
+    gathered = [None] * world_size
+    dist.all_gather_object(gathered, (quotas, capacity), group=group)
+    ref = gathered[0]
+    for r, val in enumerate(gathered[1:], start=1):
+        if val != ref:
+            raise ValueError(
+                f"All EP ranks must agree on token_quotas and max_token_quota "
+                f"(rank 0 has {ref}; rank {r} has {val})"
+            )
 
 
 def _create_context(
@@ -203,50 +300,28 @@ def _create_context(
     K: int,
     E: int,
     num_ep_ranks: int,
-    num_sms: int | None = None,
+    num_sms: int,
+    max_sms: int,
     token_padding: int = 128,
     group: "dist.ProcessGroup | None" = None,
+    transport: CommTransport | None = None,
+    meta_regions: dict[str, tuple[int, torch.dtype]] | None = None,
+    *,
+    token_quotas: tuple[int, ...],
+    max_token_quota: int,
 ) -> dict:
-    """Pre-allocate all NVLink shared buffers and local temp buffers.
+    """Pre-allocate NCCL window communication buffers and local planning scratch.
 
-    The extra logical NvS slots from token_padding are bounded by
-    (token_padding - 1) * 2 * E / num_ep_ranks. The logical capacity is then
-    rounded up to token_padding, while the physical allocation is separately
-    aligned to VMM granularity.
-    NVLink shared buffer layout:
-      - hidden_buf: [NvS_padded, H] bf16 — separate allocation, padded for VMM alignment
-      - meta_buf:   [meta_chunk_padded] int32 — merged allocation containing:
-          [0, NvS):                weights (fp32, alias as int32)
-          [NvS, NvS + R*E):       tpe gather (only rank 0 is the read/write target; symmetric reserve)
-          [NvS + R*E, ...):       planning internal scratch/staging
-          [..., +N4):             topk0 offload scratch
-          [..., +N4):             ORDER, c1 order consumed by c2/passB
-          [..., +N4):             ORDER0, rank1 rank0-c1 scratch
-          [..., +3):              cross-rank phase barrier
-          [..., +NvS):            src_info scratch published by planning and
-                                  consumed by the fresh dispatch dedup builder;
-                                  non-negative entries encode src_rank * NvS + offv,
-                                  -1 marks empty slots
+    Here E is the padded expert slot count, so epn = E // num_ep_ranks.
+    The hidden window has logical shape [NvS, H] in BF16. The int32 view
+    of the metadata window starts with NvS FP32 route weights followed
+    by NvS duplicate links at LINKS_OFF. The remaining aligned regions
+    hold the histogram and operator workspaces.
+    VMM alignment applies to the backing allocations only.
     """
-    if num_sms is not None:
-        if not isinstance(num_sms, int) or isinstance(num_sms, bool):
-            raise TypeError(
-                f"num_sms must be a positive int, got "
-                f"{type(num_sms).__name__}"
-            )
-        if num_sms <= 0:
-            raise ValueError(f"num_sms must be a positive int, got {num_sms}")
-
+    assert transport is not None, "_create_context requires a live NCCL transport"
+    rdma = transport if transport.enabled else None
     device = torch.cuda.current_device()
-    max_sms = torch.cuda.get_device_properties(device).multi_processor_count
-    if num_sms is None:
-        num_sms = min(32, max_sms)
-    if num_sms > max_sms:
-        raise ValueError(
-            f"num_sms ({num_sms}) must not exceed the device SM count "
-            f"({max_sms})"
-        )
-
     rank = dist.get_rank(group=group)
     R = num_ep_ranks
     assert R == dist.get_world_size(group=group), (
@@ -255,175 +330,125 @@ def _create_context(
     )
     N = S * K
     dev = f"cuda:{device}"
-    num_sms_dedup = _num_sms_dedup_from_env(max_sms)
+    num_sms_dedup = max_sms
 
     epn = E // R
     assert E % R == 0, f"E ({E}) must be divisible by R ({R})"
     assert isinstance(token_padding, int) and token_padding > 0, \
         f"token_padding must be a positive int, got {token_padding}"
 
-    NvS_capacity = S * K
+    _check_collective_token_quotas(token_quotas, max_token_quota, group)
 
-    # The current constructive planner lets each destination rank receive
-    # tokens from at most one remote home group. Each home group has E/R
-    # experts, so each rank has at most E/R remote expert segments, plus at
-    # most E/R local expert segments. Each non-empty segment is padded up
-    # from at least 1 real token slot to a multiple of token_padding, so the
-    # extra logical NvS slot bound is (token_padding - 1) * 2 * E/R.
-    # This tight bound is not necessarily a multiple of token_padding.
-    # Dispatch returns the full logical [NvS, H] view. Aligning NvS to
-    # token_padding lets callers launch tiled operators with fixed shapes
-    # without reading GPU-side cu_seqlens or dynamically padding the output.
-    # The physical allocation is aligned separately to VMM granularity below.
+    # All ranks reserve the largest quota plus padding for up to epn home
+    # groups and epn replicas. Each group adds at most token_padding - 1 rows.
+    # Align the full capacity for tiled operators. The local padded groups
+    # end at cu_seqlens[-1], which can be smaller than NvS.
     token_padding_extra = (token_padding - 1) * 2 * epn
-    NvS = _align_up(NvS_capacity + token_padding_extra, token_padding)
+    NvS = _align_up(max_token_quota + token_padding_extra, token_padding)
 
     # ================================================================
-    # Planning constexpr computation and int32 range guards
+    # Planning int32 range guards
     # ================================================================
-    BLOCK_SIZE_P2 = 2048
-
     int32_max = 2**31 - 1
     assert 0 < N < int32_max, (
         "planning requires 0 < S*K < int32_max: "
         f"S={S}, K={K}, S*K={N}, int32_max={int32_max}"
     )
-    num_vblocks = (N + BLOCK_SIZE_P2 - 1) // BLOCK_SIZE_P2
+    nvs_max = (1 << (32 - 1 - KIDX_BITS)) - 1
+    if NvS > nvs_max:
+        raise ValueError(
+            f"NvS ({NvS}) derived from max_token_quota ({max_token_quota}) exceeds "
+            f"primary_packed encoding limit ({nvs_max})"
+        )
+    if R * NvS > int32_max:
+        raise ValueError(
+            "dst linear rank/offset encoding would overflow CuTe Int32 arithmetic: "
+            f"R={R}, S={S}, K={K}, max_token_quota={max_token_quota}, "
+            f"NvS={NvS}, R*NvS={R * NvS}, int32_max={int32_max}"
+        )
 
-    # ================================================================
-    # Compute padded dimensions for VMM alignment
-    # ================================================================
-    NvS_padded = pad_dim0_for_alignment([NvS, H], torch.bfloat16)
-
-    # Meta offsets are int32 elements. Vectorized regions are 16B-aligned.
+    # Unified meta layout for both NVLink (D == 1) and RDMA (D > 1):
+    #   [0, NvS):                weights (fp32, alias as int32)
+    #   [LINKS_OFF, +NvS):       duplicate token links published by fresh dispatch
     WEIGHTS_OFF = 0
-    TPE_OFF = _align_up(NvS, 4)
-    PLAN_OFF = _align_up(TPE_OFF + R * E, 4)
-    broadcast_elems = 3 * E * R
-    assert broadcast_elems % 4 == 0, (
-        f"broadcast_elems ({broadcast_elems}) must be divisible by 4"
-    )
-    planning_out_elems = (
-        broadcast_elems
-        + R * (2 * epn)
-        + 2 * R * (2 * epn)
-        + epn * R
-        + 2 * R
-    )
+    links_off = _align_up(NvS, 4)
+    meta_chunk_logical = links_off + NvS
 
-    # C1 scratch segments are padded so bulk copies can stay vectorized.
-    N4 = _align_up(N, 4)
-    TOPK0_OFF = _align_up(PLAN_OFF + planning_out_elems, 4)
-    ORDER_OFF = TOPK0_OFF + N4
-    ORDER0_OFF = ORDER_OFF + N4
-    BARRIER_OFF = ORDER0_OFF + N4
-    # cross_rank_barrier uses 3 int32 per rank: 2 phase signals + 1 phase/sign
-    # counter (independent of rank count, self-resetting double buffer).
-    BARRIER_SLOTS = 3
-    SRC_INFO_OFF = BARRIER_OFF + BARRIER_SLOTS
-    meta_chunk_logical = SRC_INFO_OFF + NvS
+    assert meta_chunk_logical <= int32_max, f"per-rank metadata size exceeds int32: {meta_chunk_logical}"
 
-    # Chunk size must satisfy both VMM mapping and multicast binding.
-    gran = get_vmm_granularity()
-    mc_gran = get_multicast_granularity(R)
-    chunk_align_bytes = max(gran, mc_gran)
-    meta_chunk_bytes = meta_chunk_logical * 4
-    meta_chunk_padded = _align_up(meta_chunk_bytes, chunk_align_bytes) // 4
+    if meta_regions:
+        meta_bytes = meta_chunk_logical * 4
+        cursor = meta_bytes
+        packed = []
+        for name, (nbytes, dtype) in meta_regions.items():
+            off = _align_up(cursor, _META_REGION_ALIGN)
+            packed.append((name, off, nbytes, dtype))
+            cursor = off + nbytes
+    hidden_binding = transport.allocate((NvS, H), torch.bfloat16)
+    try:
+        meta_alloc = (transport.allocate((cursor,), torch.uint8) if meta_regions
+                      else transport.allocate((meta_chunk_logical,), torch.int32))
+    except BaseException:
+        # The transport unregisters the first window. Do not pin its storage in the traceback.
+        hidden_binding = None
+        raise
 
-    # Some CuTe DSL address expressions multiply a runtime Int32 rank/drank by
-    # these constexpr strides, so guard the largest reachable nonnegative index.
-    max_meta_index = (R - 1) * meta_chunk_padded + meta_chunk_logical - 1
-    assert max_meta_index <= int32_max, (
-        "meta_buf rank-stride indexing would overflow CuTe Int32 arithmetic: "
-        f"max_index={max_meta_index}, R={R}, S={S}, K={K}, N={N}, "
-        f"NvS={NvS}, meta_chunk_logical={meta_chunk_logical}, "
-        f"meta_chunk_padded={meta_chunk_padded}, int32_max={int32_max}"
-    )
-    max_hidden_index = (R - 1) * NvS_padded + NvS - 1
-    assert max_hidden_index <= int32_max, (
-        "hidden_buf/dst rank-stride indexing would overflow CuTe Int32 arithmetic: "
-        f"max_index={max_hidden_index}, R={R}, S={S}, K={K}, N={N}, "
-        f"NvS={NvS}, NvS_padded={NvS_padded}, int32_max={int32_max}"
-    )
+    if meta_regions:
+        meta_window = meta_alloc.window
+        meta_backing = meta_window.backing
+        comm_windows = {
+            'hidden': hidden_binding,
+            'meta': meta_window.bind(meta_backing[:meta_bytes].view(torch.int32)),
+        }
+        for name, off, nbytes, dtype in packed:
+            comm_windows[name] = meta_window.bind(meta_backing[off:off + nbytes].view(dtype))
+    else:
+        comm_windows = {'hidden': hidden_binding, 'meta': meta_alloc}
+    hidden_buf = comm_windows['hidden'].tensor
+    meta_buf = comm_windows['meta'].tensor
 
-    # ================================================================
-    # Allocate NVLink shared buffers
-    # ================================================================
-    hidden_buf = create_nvl_dist_tensor([NvS_padded, H], torch.bfloat16, rank, R, group=group)
-    meta_buf, meta_mc = create_nvl_dist_multicast_tensor(
-        [meta_chunk_padded], torch.int32, rank, R, group=group,
-    )
-
-    # Zero the barrier region on all ranks
-    for r in range(R):
-        meta_buf[r * meta_chunk_padded + BARRIER_OFF:
-                 r * meta_chunk_padded + BARRIER_OFF + BARRIER_SLOTS].zero_()
     dist.barrier(group=group)
-
 
     # ================================================================
     # Local buffers
     # ================================================================
-    alloc = torch.empty(E * R, dtype=torch.int32, device=dev)
-    group_tokens = torch.empty(R, dtype=torch.int32, device=dev)
-    z = torch.empty(R * R, dtype=torch.int32, device=dev)
-    local_hist = torch.empty(E * num_vblocks, dtype=torch.int32, device=dev)
-    # Global arrive counter (1 int32) for the software grid barrier: the
-    # equivalent of cudaLaunchCooperative's grid workspace. Self-resetting
-    # (sentinel-bit flip), allocated once and shared by planning/dispatch/
-    # combine/inter_rank, with no per-launch zeroing needed.
     grid_sync_bar = torch.zeros(1, dtype=torch.int32, device=dev)
-    # Dispatch builder scratch for fresh planning. ``kidx_to_loff`` maps each
-    # (source rank, token, topk index) key to the local NvS slot used later when
-    # expanding duplicate groups. ``builder_bar`` is a self-resetting TAG
-    # counter, so it is initialized once like grid_sync_bar.
-    primary_packed = torch.empty(R * S, dtype=torch.int32, device=dev)
-    kmask = torch.empty(R * S, dtype=torch.int32, device=dev)
-    kidx_to_loff = torch.empty(R * S * K, dtype=torch.int32, device=dev)
-    builder_bar = torch.zeros(1, dtype=torch.int32, device=dev)
+    rank_token_quotas = torch.tensor(token_quotas, dtype=torch.int32, device=dev)
+    builder_bar = torch.zeros(2, dtype=torch.int32, device=dev)
+    singleton_cursor = torch.zeros(1, dtype=torch.int32, device=dev)
 
     ctx = {
         'rank': rank,
         'group': group,
         'R': R, 'E': E, 'S': S, 'K': K, 'H': H,
         'N': N, 'NvS': NvS,
-        'NvS_capacity': NvS_capacity,
-        'NvS_padded': NvS_padded,
+        'NvS_capacity': max_token_quota,
+        'token_quotas': token_quotas,
+        'rank_token_quotas': rank_token_quotas,
         'num_sms': num_sms,
         'num_sms_dedup': num_sms_dedup,
         'token_padding': token_padding,
         'device': device,
-        'token_padding_extra': token_padding_extra,
-        # NVLink shared
+        # NCCL window-backed comm buffers (local views)
         'hidden_buf': hidden_buf,
         'meta_buf': meta_buf,
-        'meta_mc': meta_mc,
         # Meta layout
-        'meta_chunk_padded': meta_chunk_padded,
         'WEIGHTS_OFF': WEIGHTS_OFF,
-        'TPE_OFF': TPE_OFF,
-        'PLAN_OFF': PLAN_OFF,
-        'TOPK0_OFF': TOPK0_OFF,
-        'ORDER_OFF': ORDER_OFF,
-        'ORDER0_OFF': ORDER0_OFF,
-        'BARRIER_OFF': BARRIER_OFF,
-        'SRC_INFO_OFF': SRC_INFO_OFF,
-        # Local temps
-        'alloc': alloc, 'group_tokens': group_tokens,
-        'z': z,
-        'local_hist': local_hist,
+        'LINKS_OFF': links_off,
         'grid_sync_bar': grid_sync_bar,
-        'primary_packed': primary_packed,
-        'kmask': kmask,
-        'kidx_to_loff': kidx_to_loff,
         'builder_bar': builder_bar,
-        'num_vblocks': num_vblocks,
+        'singleton_cursor': singleton_cursor,
         # Local views
-        'hidden_buf_local': hidden_buf[rank * NvS_padded: rank * NvS_padded + NvS],
-        'weights_buf_local': meta_buf[rank * meta_chunk_padded + WEIGHTS_OFF:
-                                      rank * meta_chunk_padded + WEIGHTS_OFF + NvS],
+        'hidden_buf_local': hidden_buf,
+        'weights_buf_local': meta_buf[WEIGHTS_OFF:WEIGHTS_OFF + NvS],
+        'transport': transport,
+        'rdma': rdma,
+        'comm_windows': comm_windows,
+        'captured_frames': {},
     }
-    _log_context_buffer_size(ctx)
+    if rdma is None:
+        ctx['dispatch_counter'] = torch.zeros(1, dtype=torch.int32, device=dev)
+        ctx['combine_counter'] = torch.zeros(1, dtype=torch.int32, device=dev)
     return ctx
 
 
@@ -433,7 +458,15 @@ class Buffer:
     A Buffer owns the NVLink/VMM communication buffers, local scratch tensors,
     and the async communication stream used by dispatch/prefetch/combine/reduce. Call
     ``destroy()`` before tearing down the process group.
+
+    Submit collectives in the same order on all ranks, including across Buffers.
+    Keep construction and destruction separate from concurrent launches.
+    Buffers on the same process group and device order their launches in eager
+    mode and within each CUDA graph capture. Explicitly order graph replays
+    with other replays and eager calls, and order overlapping process groups.
     """
+
+    _launch_order: LaunchOrder | None = None
 
     def __init__(
         self,
@@ -446,58 +479,320 @@ class Buffer:
         token_padding: int = 128,
         group: "dist.ProcessGroup | None" = None,
         comm_stream_priority: int = -1,
-        enable_pdl: bool = True,
+        *,
+        token_quotas: Sequence[int] | torch.Tensor | None = None,
+        max_token_quota: int | None = None,
         explicitly_destroy: bool = False,
+        weight: ExpertSpec,
+        grad: ExpertSpec | None,
+        scale: ExpertSpec | None = None,
+        num_contexts: int = 0,
+        allocator=None,
+        _rdma_timing=None,
+        _shared_transport: CommTransport | None = None,
     ):
         """Allocate and hold all communication buffers.
 
         Args:
+            weight: ExpertSpec for BF16, FP8, or packed MXFP4 expert weights.
+            grad: ExpertSpec(torch.float32) for training or None for inference.
+            scale: optional ExpertSpec with dtype and physical per-expert scale shapes.
             S: input tokens per rank.
             H: hidden size.
             K: routed top-k per token.
-            E: total routed experts in the EP group; must be divisible by
-                ``num_ep_ranks``.
+            E: total real experts, at least num_ep_ranks. Rank r owns IDs in [r*E//R, (r+1)*E//R).
+                Every rank can receive ceil(E/R) remote expert replicas.
+                Both NVLink and RDMA require ceil(E/R) * R <= 4096.
             num_ep_ranks: EP group size (R); must equal the group world size.
-            num_sms: SM count for the comm kernels; must not exceed the
-                current CUDA device's SM count. None defaults to the smaller
-                of 32 and the device SM count.
-            token_padding: each non-empty VM group is padded up to a multiple
-                of this token count.
-            group: torch.distributed process group; None uses the default
-                group. Must be called after ``init_process_group``.
+            num_sms: SM budget for communication, at least 4 and at most the
+                device SM count. RDMA planning, dispatch, combine, weight
+                prefetch, and gradient reduce each launch this many CTAs (with
+                four dispatch/combine channels per SM). None defaults to the
+                smaller of 16 and the device SM count.
+            token_padding: each non-empty VM group is padded to a multiple
+                of this many rows. With ``p = token_padding``, ``epn = ceil(E/R)``
+                and ``C = self.max_token_quota``, the output capacity on every rank
+                is ``NvS = align_up(C + 2 * epn * (p - 1), p)``.
+            group: torch.distributed process group with a CUDA NCCL backend
+                (e.g. ``'nccl'`` or ``'cpu:gloo,cuda:nccl'``); None uses the
+                default group. CPU-only / ``'gloo'`` groups are not supported.
+                Must be called after ``init_process_group``.
             comm_stream_priority: priority of the async comm stream; the
                 default -1 gives it higher priority than the main stream.
-            enable_pdl: launch kernels with programmatic dependent launch;
-                False falls back to plain same-stream serial launches.
+            token_quotas: default upper bounds on routed rows received per rank
+                before padding. None gives each rank exactly ``S * K`` rows.
+                All EP ranks must supply the same valid length-R sequence or
+                1D tensor of non-negative integers. Local validation precedes
+                the collective check, so one invalid input can leave peers waiting.
+                The bounds ``sum(q) >= R * S * K`` and ``(R - 1) * max(q) <= sum(q)``
+                guarantee that at most ``epn`` replicas per rank suffice.
+            max_token_quota: reserve this many unpadded rows per rank for
+                per-dispatch quotas. Defaults to the largest default quota.
+                All EP ranks must reserve the same capacity.
+            allocator: optional callable receiving a padded byte count and returning a fresh
+                aligned NCCL-compatible 1D CUDA uint8 tensor on the current device. Only
+                window allocations use it. MoonEP still owns registration and teardown.
             explicitly_destroy: if True, warn (instead of auto-destroying)
                 when the Buffer is garbage-collected without ``destroy()``.
+            num_contexts: 0 (default) discovers the NCCL topology. A single LSA
+                team uses NVLink without configuring GIN contexts. For multi-domain
+                RDMA, 0 selects a budget of 17 on ConnectX-8, 33 on ConnectX-7, or
+                65 if neither adapter is detected. Automatic combine and prefetch
+                can use up to 32 contexts on ConnectX-8, one per communication
+                CTA. A positive integer sets a common upper bound for all
+                operators. All EP ranks must agree on the budgets.
         """
+        assert E >= num_ep_ranks > 0, f"MoonEP requires E >= EP > 0, got E={E}, EP={num_ep_ranks}"
+        slot_count = _align_up(E, num_ep_ranks)
+        if slot_count > MAX_PLANNING_EXPERTS:
+            raise ValueError(
+                f"E={E}, R={num_ep_ranks} require {slot_count} padded expert slots, "
+                f"exceeding the planner limit of {MAX_PLANNING_EXPERTS}"
+            )
         assert isinstance(comm_stream_priority, int), (
             f"comm_stream_priority must be an int, got "
             f"{type(comm_stream_priority).__name__}"
         )
-        assert isinstance(enable_pdl, bool), (
-            f"enable_pdl must be a bool, got {type(enable_pdl).__name__}"
+        normalized_quotas, capacity = _normalize_token_quotas(
+            token_quotas, num_ep_ranks, S * K, max_token_quota
         )
+        self._expert_layout = ExpertLayout(H, weight, grad, scale)
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("construct Buffer before CUDA Graph capture")
         self.explicitly_destroy = explicitly_destroy
         self.comm_stream_priority = comm_stream_priority
-        self.enable_pdl = enable_pdl
         self._comm_stream: torch.cuda.Stream | None = None
+        self._ctx = None
         self._destroyed = False
-        self._ctx = _create_context(
-            S, H, K, E, num_ep_ranks,
-            num_sms=num_sms,
-            token_padding=token_padding,
-            group=group,
-        )
-        self._comm_stream = torch.cuda.Stream(
-            device=int(self._ctx['device']),
-            priority=self.comm_stream_priority,
-        )
+        self._transport = None
+        self._owns_transport = True
+        self._buffer_windows: set[CommWindow] = set()
+        self._expert_pools: dict[ExpertPool, WindowTensor] = {}
+        existing_windows: set[CommWindow] = set()
+        try:
+            num_sms, max_sms = _sm_budget(num_sms)
+            _validate_num_contexts(num_contexts)
+            resolved_group = _require_nccl_group(group)
+            if _shared_transport is not None:
+                if allocator is not None:
+                    raise ValueError("supply the allocator on the shared transport instead")
+                if not isinstance(_shared_transport, CommTransport):
+                    raise TypeError("_shared_transport must be a CommTransport instance")
+                if _shared_transport.closed:
+                    raise RuntimeError("_shared_transport has been destroyed")
+                if _shared_transport.group is not group or _shared_transport.world_size != num_ep_ranks:
+                    raise ValueError("_shared_transport group/world_size must match Buffer")
+                if _shared_transport.device != torch.cuda.current_device():
+                    raise ValueError("_shared_transport device must match current CUDA device")
+                if _shared_transport.enabled:
+                    from .constants import RDMA_CHANNELS_PER_SM
+                    if _shared_transport.num_channels != RDMA_CHANNELS_PER_SM * num_sms:
+                        raise ValueError("_shared_transport num_channels does not match num_sms")
+                self._transport = _shared_transport
+                self._owns_transport = False
+            else:
+                self._transport = CommTransport(
+                    group, num_sms=num_sms, num_contexts=num_contexts, timing=_rdma_timing,
+                    allocator=allocator,
+                )
+            existing_windows = (
+                set(self._transport._windows.values())
+                if not self._owns_transport
+                else set()
+            )
+            from .planning.exchange import ExchangeLayout
+            from .planning.planner import RdmaPlanner
+            from .rdma_prefetch import RdmaPrefetch
+            from .rdma_grad_reduce import RdmaGradReduce
+
+            layout = self._expert_layout
+            plan_ctx = {
+                'transport': self._transport, 'rdma': self._transport,
+                'E': slot_count, 'S': S, 'H': H, 'K': K, 'num_sms': num_sms,
+            }
+            hist_bytes = ExchangeLayout(num_ep_ranks, self._transport.lsa_size, slot_count).words * 4
+            meta_regions = {'planner_histogram': (hist_bytes, torch.int32)}
+            if layout.grad is not None:
+                reduce_scratch_bytes, reduce_control_bytes = RdmaGradReduce.workspace_sizes(plan_ctx, layout.grad)
+                meta_regions['reduce_control'] = (reduce_control_bytes, torch.uint8)
+            else:
+                reduce_scratch_bytes = 0
+            prefetch_scratch_bytes, prefetch_control_bytes = RdmaPrefetch.workspace_sizes(
+                plan_ctx, layout.weight, scale_payload=layout.scale,
+            )
+            meta_regions['prefetch_weight_control'] = (prefetch_control_bytes, torch.uint8)
+            shared_scratch_bytes = max(reduce_scratch_bytes, prefetch_scratch_bytes)
+            meta_regions['expert_scratch'] = (shared_scratch_bytes, torch.uint8)
+            if self._transport.enabled:
+                from .rdma_dispatch import RdmaDispatch
+                from .rdma_combine import RdmaCombine
+                dispatch_send_bytes, dispatch_recv_bytes = RdmaDispatch.workspace_sizes(plan_ctx)
+                meta_regions['dispatch_send'] = (dispatch_send_bytes, torch.uint8)
+                meta_regions['dispatch_recv'] = (dispatch_recv_bytes, torch.uint8)
+
+            ctx = self._ctx = _create_context(
+                S, H, K, slot_count, num_ep_ranks, num_sms, max_sms,
+                token_padding=token_padding, group=group, transport=self._transport,
+                token_quotas=normalized_quotas, max_token_quota=capacity, meta_regions=meta_regions,
+            )
+            ctx['num_experts'] = E
+            ctx['comm_arg'] = self._transport._attach_buffer(self)
+            shared_scratch = ctx['comm_windows'].pop('expert_scratch')
+            planner = RdmaPlanner._for_transport(
+                self._transport, slot_count, ctx['NvS_capacity'],
+                routing=(ctx['N'], K, ctx['NvS'], token_padding),
+                num_sms=num_sms, histogram_buffer=ctx['comm_windows']['planner_histogram'],
+                comm_arg=ctx['comm_arg'],
+            )
+            ctx['planner'] = planner
+            ctx['rdma_planner'] = planner
+            grad_reduce = (
+                RdmaGradReduce(
+                    ctx, layout.grad,
+                    scratch=shared_scratch, control=ctx['comm_windows']['reduce_control'],
+                )
+                if layout.grad is not None else None
+            )
+            prefetch = RdmaPrefetch(
+                ctx, layout.weight, scale_payload=layout.scale,
+                scratch=shared_scratch, control=ctx['comm_windows']['prefetch_weight_control'],
+            )
+            ctx['grad_reduce'] = grad_reduce
+            ctx['rdma_grad_reduce'] = grad_reduce
+            ctx['prefetch'] = prefetch
+            ctx['rdma_prefetch'] = prefetch
+            frame_layouts = [op.frame_layout for op in (prefetch, grad_reduce) if op is not None]
+            if self._transport.enabled:
+                ctx['rdma_dispatch'] = RdmaDispatch(
+                    ctx, frame_layouts,
+                    send=ctx['comm_windows']['dispatch_send'],
+                    recv=ctx['comm_windows']['dispatch_recv'],
+                )
+                ctx['rdma_combine'] = RdmaCombine(ctx, ctx['rdma_dispatch'])
+            else:
+                ctx['nvlink_dispatch'] = NvlinkDispatch(ctx, frame_layouts)
+            self._buffer_windows = set(self._transport._windows.values()) - existing_windows
+            self._comm_stream = torch.cuda.Stream(device=int(ctx['device']), priority=self.comm_stream_priority)
+            _log_context_buffer_size(ctx, self._buffer_windows)
+            self._launch_order = LaunchOrder.attach(self, resolved_group, ctx['device'])
+        except BaseException:
+            if self._transport is not None and not self._owns_transport:
+                self._buffer_windows = set(self._transport._windows.values()) - existing_windows
+            self.destroy()
+            raise
 
     @property
     def destroyed(self) -> bool:
         return self._destroyed
+
+    @property
+    def rdma_enabled(self) -> bool:
+        """Whether this Buffer uses registered RDMA pools for expert communication."""
+        return self._require_ctx()['rdma'] is not None
+
+    @property
+    def num_sms(self) -> int:
+        return self._require_ctx()['num_sms']
+
+    @property
+    def token_quotas(self) -> tuple[int, ...]:
+        """Default quotas used when a fresh dispatch omits token_quotas."""
+        return self._require_ctx()['token_quotas']
+
+    @property
+    def max_token_quota(self) -> int:
+        """Fixed per-rank capacity before padding."""
+        return self._require_ctx()['NvS_capacity']
+
+    @property
+    def lsa_size(self) -> int:
+        """Number of consecutive EP ranks in each NVLink domain."""
+        return self._require_ctx()['transport'].lsa_size
+
+    @property
+    def num_contexts(self) -> int:
+        """Usable GIN context budget for dispatch and gradient reduce."""
+        rdma = self._require_ctx()['rdma']
+        return rdma.num_contexts if rdma is not None else 0
+
+    @property
+    def combine_num_contexts(self) -> int:
+        """GIN contexts used by combine, at most one per communication CTA."""
+        ctx = self._require_ctx()
+        return ctx['rdma_combine'].num_contexts if ctx['rdma'] is not None else 0
+
+    @property
+    def allocated_gin_contexts(self) -> int:
+        """Raw GIN context count reported by NCCL for this Buffer."""
+        rdma = self._require_ctx()['rdma']
+        return rdma.allocated_contexts if rdma is not None else 0
+
+    def _expert_pool_view(self, pool: ExpertPool):
+        if not isinstance(pool, ExpertPool):
+            raise TypeError("expected an ExpertPool for expert replica slots")
+        if pool not in self._expert_pools:
+            ctx = self._require_ctx()
+            group = dist.group.WORLD if ctx['group'] is None else ctx['group']
+            if (pool.group is not group or pool.local.device.index != ctx['device']
+                    or torch.cuda.current_device() != ctx['device']):
+                raise ValueError("expert pool must belong to this Buffer's group and device")
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("Call prepare_expert_pools before CUDA Graph capture")
+            transport = self._transport
+            window = None
+            try:
+                with _collective_setup(group, "Register expert pool"):
+                    window = transport.register(pool._backing)
+                    view = window.bind(pool.local)
+            except BaseException:
+                # All ranks drain, including ranks without a new local window.
+                acquired = (window,) if window is not None and window not in self._buffer_windows else ()
+                self._unregister_windows(acquired)
+                raise
+            self._buffer_windows.add(window)
+            self._expert_pools[pool] = view
+        return self._expert_pools[pool]
+
+    def prepare_expert_pools(self, pools) -> None:
+        """Collectively prepare pools before first use in CUDA graph capture.
+
+        Eager prefetch and reduce prepare their pools on first use. All ranks
+        must prepare pools in the same order.
+        """
+        for pool in pools:
+            self._expert_pool_view(pool)
+
+    def release_expert_pools(self, pools) -> None:
+        """Collectively drain uses and detach these pools. Release captured graphs first."""
+        bound = [pool for pool in pools if pool in self._expert_pools]
+        if not bound:
+            return
+        self._require_ctx()
+        self._unregister_windows(self._expert_pools[pool].window for pool in bound)
+        for pool in bound:
+            self._expert_pools.pop(pool, None)
+
+    def release_captured_plans(self) -> None:
+        """Collectively drop frame bindings kept alive for CUDA Graph replay.
+
+        First reset or destroy ALL graphs using this Buffer's prefetch or
+        gradient reduction. This drains outstanding work but cannot prevent
+        a later replay from using the freed addresses. Pools stay registered.
+        """
+        ctx = self._require_ctx()
+        self._transport.synchronize()
+        ctx['captured_frames'].clear()
+
+    def _unregister_windows(self, windows) -> None:
+        """Collectively drain work and close windows after their last Buffer detaches."""
+        transport = self._transport
+        windows = set(windows)
+        retiring = windows.copy()
+        for other in transport._attached_buffers:
+            if other is not self:
+                retiring.difference_update(other._buffer_windows)
+        transport.unregister(retiring)
+        self._buffer_windows.difference_update(windows)
 
     @property
     def hidden_nvsh_buffer_view(self) -> torch.Tensor:
@@ -525,44 +820,43 @@ class Buffer:
         return self._ctx
 
     def destroy(self) -> None:
-        """Synchronize and release all VMM/NVLink resources held by this Buffer.
+        """Collectively drain work and release all owned windows and communicators.
 
-        Must be called before tearing down the process group. Idempotent.
+        Release captured CUDA graphs first. Call before tearing down the EP
+        process group. Repeated calls after a successful destroy are harmless.
         """
         if self._destroyed:
             return
         ctx = self._ctx
-        if ctx is None:
-            self._destroyed = True
-            return
-
-        if self._comm_stream is not None:
-            self._comm_stream.synchronize()
-        torch.cuda.synchronize()
-        group = ctx.get('group')
-        if dist.is_initialized():
-            dist.barrier(group=group)
-
-        # Drop views before owners. Tensor deleters release VMM mappings and
-        # multicast handles once the Python references disappear.
-        for key in (
-            'hidden_buf_local',
-            'weights_buf_local',
-            'meta_mc',
-            'meta_buf',
-            'hidden_buf',
-            'alloc',
-            'group_tokens',
-            'z',
-            'local_hist',
-            'grid_sync_bar',
-            'primary_packed',
-            'kmask',
-            'kidx_to_loff',
-            'builder_bar',
-        ):
-            ctx.pop(key, None)
-        ctx.clear()
+        planner = ctx.get('rdma_planner') if ctx is not None else None
+        if planner is not None and ctx['rdma'] is not None:
+            # Retire the private GIN communicator before its parent transport.
+            planner.close()
+        if self._transport is not None:
+            if self._owns_transport:
+                # Also owns allocations made before _create_context or a kernel constructor failed.
+                self._transport.destroy()
+            else:
+                if self._comm_stream is not None:
+                    self._comm_stream.synchronize()
+                if not self._transport.closed:
+                    self._unregister_windows(w for w in self._buffer_windows if w.is_valid)
+                self._transport._detach_buffer(self)
+            self._buffer_windows.clear()
+            self._transport = None
+        if ctx is not None:
+            if planner is not None and ctx['rdma'] is None:
+                # This histogram borrows the window and DevComm. Keep its epoch
+                # alive through the transport's drain on every execution stream.
+                planner.close(transport_drained=True)
+            # Release tensor views before their window mappings.
+            for key in ('hidden_buf_local', 'weights_buf_local', 'meta_buf', 'hidden_buf'):
+                ctx.pop(key, None)
+            ctx.clear()
+        self._expert_pools.clear()
+        if self._launch_order is not None:
+            self._launch_order.detach(self)
+            self._launch_order = None
         self._ctx = None
         self._comm_stream = None
         self._destroyed = True
@@ -571,6 +865,8 @@ class Buffer:
         if getattr(self, "_destroyed", True):
             return
         if getattr(self, "explicitly_destroy", False):
+            if self._comm_stream is not None:
+                self._comm_stream.synchronize()
             warnings.warn(
                 "MoonEP Buffer was not destroyed explicitly; resources may leak.",
                 ResourceWarning,
@@ -584,68 +880,77 @@ class Buffer:
                 ResourceWarning,
             )
 
-    @staticmethod
-    def _record_streams(tensors, stream: torch.cuda.Stream) -> None:
-        for t in tensors:
-            if t is not None:
-                t.record_stream(stream)
+    def _launch(self, async_finish: bool, operation, *args, **kwargs) -> MoonEPHandle | None:
+        order = self._launch_order
+        ordered = order is not None and order.shared
+        if not async_finish and not ordered:
+            operation(*args, **kwargs)
+            return None
 
-    @staticmethod
-    def _plan_runtime_tensors(plan: MoonEPCommPlan):
-        return (
-            plan.dst,
-            plan.experts_to_copy,
-            plan.zero_fill_ranges,
-            plan.remote_stats,
-            plan.dup_groups,
-            plan.dup_loffs,
-            plan.dup_counts,
-        )
+        comm = self._comm_stream
+        assert comm is not None, "MoonEP Buffer communication stream is not initialized"
+        origin = torch.cuda.current_stream(comm.device)
+        stream = comm if async_finish else origin
+        # The previous event, submission and new event must stay together
+        # even when a launcher releases the GIL. Preserve each stream's priority.
+        with (order.lock if ordered else nullcontext()):
+            if async_finish:
+                comm.wait_stream(origin)
+            with torch.cuda.stream(stream):
+                try:
+                    capture_id = order.wait(stream) if ordered else None
+                    operation(*args, **kwargs)
+                    done = stream.record_event()
+                except BaseException:
+                    # A partial launch can leave work without a completion event.
+                    # Drain it before admitting another Buffer and dropping args.
+                    _drain_failed_launch(stream, origin)
+                    raise
+                if ordered:
+                    order.record(capture_id, stream, done)
+        if async_finish:
+            return MoonEPHandle(done, origin, (args, kwargs))
+        return None
 
     def _run_dispatch_on_current_stream(
         self,
         ctx: dict,
-        hidden_sh: torch.Tensor,
+        hidden_sh: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         route_weights_sk: torch.Tensor | None,
         planning_args,
         plan: MoonEPCommPlan,
-        hidden_nvsh: torch.Tensor,
+        hidden_nvsh: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         route_weights_nvs: torch.Tensor | None,
         *,
-        inter_rank_sync: bool,
         zero_copy: bool,
         route_weights_zero_copy: bool,
     ) -> None:
-        if inter_rank_sync:
-            launch_inter_rank_sync(ctx)
-
+        launch_inter_rank_sync(ctx)
         if planning_args is not None:
-            topk_flat, tokens_per_expert, cu_seqlens = planning_args
-            launch_planning(ctx, topk_flat, tokens_per_expert, cu_seqlens, plan)
-
-        # Fresh planning publishes dst/src_info immediately before dispatch, so
-        # dispatch can safely materialize the plan-owned dedup structures from
-        # those temporaries. Plan-reuse paths must keep the saved structures
-        # untouched. Dispatch also zero-fills the segment-padding rows of the
-        # local shard (zero warp, plan.zero_fill_ranges).
-        launch_dispatch(
-            ctx,
-            hidden_sh,
-            route_weights_sk,
-            plan,
-            build_dedup_map=planning_args is not None,
-            pdl_trigger=self.enable_pdl,
+            topk, tokens_per_expert, cu_seqlens, quotas = planning_args
+            launch_planning(ctx, topk, tokens_per_expert, cu_seqlens, plan, token_quotas=quotas)
+        if ctx.get('rdma') is not None:
+            ctx['rdma_dispatch'].launch(hidden_sh, route_weights_sk, plan, build_plan=planning_args is not None)
+        else:
+            ctx['nvlink_dispatch'].launch(hidden_sh, route_weights_sk, plan, build_plan=planning_args is not None)
+        weights_out = (
+            None
+            if (route_weights_nvs is None or route_weights_zero_copy)
+            else route_weights_nvs
         )
-        # In-place duplicate expansion on the NVL shard: after this the shard
-        # holds the full user-visible [NvS, H] layout.
-        launch_dispatch_epilogue(ctx, plan, pdl_launch=self.enable_pdl)
-        # master-style boundary copies (same stream, plain SM copies), gated
-        # independently per output tensor.
-        if not zero_copy:
-            hidden_nvsh.copy_(ctx['hidden_buf_local'])
-        if route_weights_nvs is not None and not route_weights_zero_copy:
-            route_weights_nvs.copy_(
-                ctx['weights_buf_local'].view(torch.float32)
+        if isinstance(hidden_nvsh, tuple):
+            # Expand duplicates directly into the two GEMM outputs in the
+            # existing epilogue, including the destination-row scale swizzle
+            # and optional non-zero-copy routing-weights copy.
+            launch_dispatch_epilogue(
+                ctx, plan, mxfp8_out=hidden_nvsh, weights_out=weights_out,
+            )
+        else:
+            launch_dispatch_epilogue(
+                ctx,
+                plan,
+                hidden_out=None if zero_copy else hidden_nvsh,
+                weights_out=weights_out,
             )
 
     def _run_combine_on_current_stream(
@@ -657,79 +962,73 @@ class Buffer:
         route_weights_nvs: torch.Tensor | None,
         route_weights_sk: torch.Tensor | None,
         *,
-        inter_rank_sync: bool,
         zero_copy: bool,
         router_weights_zero_copy: bool,
     ) -> None:
-        # Pre-staging sync keeps its master-era position; combine's own entry
-        # cross_rank_barrier publishes the staged + accumulated NVL writes.
-        if inter_rank_sync:
-            launch_inter_rank_sync(ctx)
-        # master-style boundary copies into the shard (same stream), gated
-        # independently per input tensor.
-        if not zero_copy:
-            ctx['hidden_buf_local'].copy_(hidden_nvsh)
-        if route_weights_nvs is not None and not router_weights_zero_copy:
-            ctx['weights_buf_local'].copy_(
-                route_weights_nvs.view(torch.int32)
-            )
-        # In-place fp32 accumulation of duplicate rows into their primary.
-        launch_combine_prologue(ctx, plan, pdl_trigger=self.enable_pdl)
-        launch_combine(
-            ctx,
-            hidden_sh,
-            plan.dst,
-            output_sk=route_weights_sk,
-            pdl_launch=self.enable_pdl,
+        launch_inter_rank_sync(ctx)
+        hidden_in = None if zero_copy else hidden_nvsh
+        weights_in = (
+            None
+            if (route_weights_nvs is None or router_weights_zero_copy)
+            else route_weights_nvs
         )
+        if ctx.get('rdma') is not None:
+            ctx['rdma_combine'].launch(
+                plan, hidden_sh, route_weights_sk,
+                hidden_in=hidden_in, weights_in=weights_in,
+            )
+        else:
+            # The prologue mutates zero-copy inputs. Validate the selected
+            # communication kernel first so a failed launch can be retried.
+            compiled, args = prepare_combine(ctx, hidden_sh, plan.dst, route_weights_sk)
+            launch_combine_prologue(
+                ctx, plan, hidden_in=hidden_in, weights_in=weights_in,
+            )
+            compiled(*args)
 
     def _run_reduce_grad_on_current_stream(
         self,
         ctx: dict,
-        experts_to_copy: torch.Tensor,
+        plan: MoonEPCommPlan,
         grad_reduce_args,
     ) -> None:
-        _launch_grad_reduces(ctx, experts_to_copy, *grad_reduce_args)
+        op = ctx['grad_reduce']
+        op._launch_validated(op.bind(plan.rail, plan), *grad_reduce_args)
 
-    def _run_prefetch_weight_on_current_stream(
-        self,
-        ctx: dict,
-        experts_to_copy: torch.Tensor,
-        weight_prefetch_args,
-        scale_prefetch_args=None,
-    ) -> None:
-        launch_prefetch(
-            *weight_prefetch_args,
-            experts_to_copy,
-            scales=scale_prefetch_args,
-            rank=int(ctx['rank']),
-            num_sms=int(ctx['num_sms']),
-            meta_buf=ctx['meta_buf'],
-            meta_stride=int(ctx['meta_chunk_padded']),
-            barrier_off=int(ctx['BARRIER_OFF']),
-            grid_sync_bar=ctx['grid_sync_bar'],
-        )
+    def _run_prefetch_weight_on_current_stream(self, ctx: dict, plan: MoonEPCommPlan, sources, pools) -> None:
+        op = ctx['prefetch']
+        op._launch_validated(op.bind(plan.rail, plan), sources, pools)
 
     def dispatch(
         self,
-        hidden_sh: torch.Tensor,
+        hidden_sh: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         route_weights_sk: torch.Tensor | None = None,
         topk_experts_sk: torch.Tensor | None = None,
         tokens_per_expert: torch.Tensor | None = None,
         plan: MoonEPCommPlan | None = None,
         async_finish: bool = False,
         *,
-        inter_rank_sync: bool = True,
+        token_quotas: torch.Tensor | None = None,
         zero_copy: bool = False,
         router_weights_zero_copy: bool = False,
     ):
         """dispatch fwd: run planning (unless reusing a plan) and scatter tokens
-        to their expert-grouped positions on remote ranks.
+        to their expert-grouped positions on remote ranks. All ranks synchronize
+        on the execution stream before planning or reusing a plan.
 
         Args:
-            hidden_sh: [S, H] bf16 input tokens.
-            route_weights_sk: [S, K] fp32 routing weights; None skips the
-                weights buffer entirely.
+            hidden_sh: [S, H] BF16 or a rowwise MXFP8 pair (E4M3FN data,
+                uint8 UE8M0 scales in cuBLAS 128x4 layout). Data and scales
+                must be contiguous and 4B aligned. Prefer 16B-aligned data
+                for bulk loads.
+                Keep them separate from the communication window and
+                unmodified until dispatch finishes. One scale per
+                32 channels, padded to [ceil(S/128)*128, ceil(H/128)*4].
+                All ranks must use the same format in each call. Plans are
+                reusable across formats. MXFP8 requires zero_copy=False.
+            route_weights_sk: [S, K] fp32 routing weights. On each call,
+                all ranks must pass a tensor or all must pass None to skip
+                routing weights.
             topk_experts_sk: [S, K] int32 expert ids; required when ``plan``
                 is None.
             tokens_per_expert: [E] int32 local token count per expert;
@@ -738,11 +1037,17 @@ class Buffer:
                 ``topk_experts_sk`` / ``tokens_per_expert`` are ignored. This
                 is the combine bwd path: re-dispatching ``grad_output_sh``
                 with the fwd plan scatters the output grad back to VM group
-                order.
-            async_finish: run on the comm stream and append a CUDA event to
+                order. The plan must match the Buffer's real expert count, EP
+                size and padded output capacity ``NvS``.
+            token_quotas: override the Buffer defaults for this fresh plan only.
+                Supply a contiguous int32 [R] tensor on the Buffer's CUDA device.
+                All EP ranks must provide identical values satisfying the
+                constructor bounds and ``q[r] <= self.max_token_quota``.
+                Only tensor metadata is checked on the host. Do not mutate the
+                tensor until dispatch completes. During graph replay update the
+                same allocation in place before replay. Omit when reusing a plan.
+            async_finish: run on the comm stream and append a MoonEPHandle to
                 the return value.
-            inter_rank_sync: run a CuTe DSL rank sync before planning
-                (default True).
             zero_copy: return a view of the communication buffer
                 (``hidden_buf_local``) instead of a fresh tensor. The view
                 aliases state that the next dispatch/combine on this Buffer
@@ -761,34 +1066,66 @@ class Buffer:
 
         Returns:
             ``(hidden_nvsh, route_weights_nvs, cu_seqlens, plan)``, plus a
-            comm-stream CUDA event when ``async_finish=True``:
+            ``MoonEPHandle`` when ``async_finish=True``:
 
-            - hidden_nvsh: [NvS, H] bf16 dispatched tokens in physical VM
-              group order.
+            - hidden_nvsh: dispatched tokens in physical VM group order,
+              in the input format with NvS in place of S.
             - route_weights_nvs: [NvS] fp32, or None when ``route_weights_sk``
               is None.
-            - cu_seqlens: [2*epn] int32 padded token end offset per VM group
-              row, where epn=E/R; None on the plan-reuse path.
+            - cu_seqlens: int32 exclusive end offsets for the padded groups of
+              local real experts followed by ``ceil(E/R)`` replica slots. Only
+              ``[0, cu_seqlens[-1])`` is defined for hidden rows and route weights.
+              It includes per-group zero padding. Exclude the remaining rows up
+              to ``NvS`` from computation. Save these offsets with the plan,
+              since dispatch returns None for this field when reusing a plan.
             - plan: MoonEPCommPlan; save it for prefetch/combine and both
               backward passes.
         """
         ctx = self._require_ctx()
 
+        if token_quotas is not None:
+            if plan is not None:
+                raise ValueError("token_quotas cannot override a saved plan")
+            # Reject malformed inputs before enqueuing any collective work.
+            ctx['planner'].check_token_quotas(token_quotas)
         if plan is None:
             assert topk_experts_sk is not None and tokens_per_expert is not None
-            topk_flat = topk_experts_sk.reshape(-1)
-            assert topk_flat.dtype == torch.int32 and topk_flat.numel() == int(ctx['N'])
+            assert topk_experts_sk.dtype == torch.int32 and topk_experts_sk.numel() == int(ctx['N'])
             assert tokens_per_expert.dtype == torch.int32
-            assert tokens_per_expert.numel() == int(ctx['E']) and tokens_per_expert.is_contiguous()
+            assert tokens_per_expert.numel() == ctx['num_experts'] and tokens_per_expert.is_contiguous()
             plan, cu_seqlens = allocate_planning_outputs(ctx)
-            planning_args = (topk_flat, tokens_per_expert, cu_seqlens)
+            if ctx.get('rdma') is not None:
+                plan = ctx['rdma_dispatch'].make_plan(plan)
+            planning_args = (topk_experts_sk, tokens_per_expert, cu_seqlens, token_quotas)
         else:
             cu_seqlens = None
             planning_args = None
             assert isinstance(plan, MoonEPCommPlan)
+            plan._check_expert_layout(ctx)
 
-        if zero_copy:
-            hidden_nvsh = ctx['hidden_buf_local']
+        device = ctx['hidden_buf_local'].device
+        is_mxfp8 = isinstance(hidden_sh, tuple)
+        if is_mxfp8:
+            if zero_copy:
+                raise ValueError("MXFP8 dispatch requires copy-out to restore the scale layout")
+            mxfp8.validate(hidden_sh, ctx['S'], ctx['H'], device)
+        else:
+            assert hidden_sh is not None
+            assert hidden_sh.dtype == torch.bfloat16 and hidden_sh.is_contiguous() and hidden_sh.is_cuda
+            assert tuple(hidden_sh.shape) == (int(ctx['S']), int(ctx['H']))
+            assert hidden_sh.device == device
+            assert hidden_sh.data_ptr() % 16 == 0
+        if route_weights_sk is not None:
+            assert route_weights_sk.dtype == torch.float32 and route_weights_sk.is_contiguous()
+            assert route_weights_sk.is_cuda and route_weights_sk.device == device
+            assert tuple(route_weights_sk.shape) == (int(ctx['S']), int(ctx['K']))
+
+        if is_mxfp8:
+            hidden_nvsh = mxfp8.allocate_output(ctx['NvS'], ctx['H'], device)
+        elif zero_copy:
+            # Return an independent Tensor object sharing the shard storage so
+            # autograd.Function cannot attach grad_fn to Buffer._ctx['hidden_buf_local'].
+            hidden_nvsh = ctx['hidden_buf_local'].detach()
         else:
             hidden_nvsh = torch.empty_like(ctx['hidden_buf_local'])
         if route_weights_sk is None:
@@ -800,55 +1137,45 @@ class Buffer:
                 ctx['NvS'], dtype=torch.float32, device=ctx['meta_buf'].device
             )
 
-        if not async_finish:
-            self._run_dispatch_on_current_stream(
-                ctx,
-                hidden_sh,
-                route_weights_sk,
-                planning_args,
-                plan,
-                hidden_nvsh,
-                route_weights_nvs,
-                inter_rank_sync=inter_rank_sync,
-                zero_copy=zero_copy,
-                route_weights_zero_copy=router_weights_zero_copy,
-            )
-            return hidden_nvsh, route_weights_nvs, cu_seqlens, plan
-
-        main_stream = torch.cuda.current_stream()
-        comm = self._comm_stream
-        assert comm is not None, "MoonEP Buffer communication stream is not initialized"
-
-        tensors_to_record = [
+        # Detach returned outputs inside the handle so storing the handle on an
+        # autograd.Function ctx cannot close a cycle through output.grad_fn.
+        launch_output = hidden_nvsh
+        if async_finish:
+            if is_mxfp8:
+                data, scales = hidden_nvsh
+                launch_output = (data.detach(), scales.detach())
+            else:
+                launch_output = hidden_nvsh.detach()
+        done = self._launch(
+            async_finish,
+            self._run_dispatch_on_current_stream,
+            ctx,
             hidden_sh,
             route_weights_sk,
-            hidden_nvsh,
-            route_weights_nvs,
-            *self._plan_runtime_tensors(plan),
-        ]
-        if planning_args is not None:
-            tensors_to_record.extend(planning_args)
-        self._record_streams(tensors_to_record, comm)
+            planning_args,
+            plan,
+            launch_output,
+            (
+                None
+                if route_weights_nvs is None
+                else (route_weights_nvs.detach() if async_finish else route_weights_nvs)
+            ),
+            zero_copy=zero_copy,
+            route_weights_zero_copy=router_weights_zero_copy,
+        )
+        result = (hidden_nvsh, route_weights_nvs, cu_seqlens, plan)
+        return (*result, done) if async_finish else result
 
-        input_ready = main_stream.record_event()
-        comm.wait_event(input_ready)
-
-        with torch.cuda.stream(comm):
-            self._run_dispatch_on_current_stream(
-                ctx,
-                hidden_sh,
-                route_weights_sk,
-                planning_args,
-                plan,
-                hidden_nvsh,
-                route_weights_nvs,
-                inter_rank_sync=inter_rank_sync,
-                zero_copy=zero_copy,
-                route_weights_zero_copy=router_weights_zero_copy,
-            )
-            done = comm.record_event()
-
-        return hidden_nvsh, route_weights_nvs, cu_seqlens, plan, done
+    def _validate_expert_pairs(self, ctx, payload, sources, pools, role):
+        epn = ctx['E'] // ctx['R']
+        local_experts = len(_expert_range(ctx['num_experts'], ctx['R'], ctx['rank']))
+        if any(x is None for x in (*sources, *pools)):
+            raise ValueError(f"provide gate/up/down {role} tensors and pools together")
+        pools = tuple(self._expert_pool_view(pool) for pool in pools)
+        tensors = payload._rdma_sources(self._transport, sources, pools, epn, role, local_experts)
+        if ctx.get('rdma') is None and any(t.data_ptr() % 16 for t in tensors):
+            raise ValueError(f"NVLink {role} source must be 16-byte aligned")
+        return tensors, pools
 
     def prefetch_weight(
         self,
@@ -858,130 +1185,76 @@ class Buffer:
         local_gate_weight: torch.Tensor | None = None,
         local_up_weight: torch.Tensor | None = None,
         local_down_weight: torch.Tensor | None = None,
-        gate_prefetch_buffer: torch.Tensor | None = None,
-        up_prefetch_buffer: torch.Tensor | None = None,
-        down_prefetch_buffer: torch.Tensor | None = None,
+        gate_prefetch_buffer: ExpertPool | None = None,
+        up_prefetch_buffer: ExpertPool | None = None,
+        down_prefetch_buffer: ExpertPool | None = None,
         local_gate_scale: torch.Tensor | None = None,
         local_up_scale: torch.Tensor | None = None,
         local_down_scale: torch.Tensor | None = None,
-        gate_scale_prefetch_buffer: torch.Tensor | None = None,
-        up_scale_prefetch_buffer: torch.Tensor | None = None,
-        down_scale_prefetch_buffer: torch.Tensor | None = None,
-    ):
+        gate_scale_prefetch_buffer: ExpertPool | None = None,
+        up_scale_prefetch_buffer: ExpertPool | None = None,
+        down_scale_prefetch_buffer: ExpertPool | None = None,
+    ) -> MoonEPHandle | None:
         """Push local expert weights selected by ``plan`` into all ranks'
         prefetch slots (dispatch fwd, weight side).
 
+        Pass an ExpertPool for each destination and read its replica slots through
+        ``pool.local`` or a compute alias of its shareable handle. Every local
+        weight, scale and pool view must have a 16-byte-aligned start and a per-expert
+        payload size divisible by 16 bytes on every rank. Prefetch completes
+        for this physical NVLink domain. A stream that waits on the returned
+        handle can consume its local pool. Synchronize explicitly before a
+        consumer on one domain reads another domain's pool. Registration and
+        binding happen before capture and are reused across calls.
+
         Args:
             plan: MoonEPCommPlan returned by ``dispatch``.
-            async_finish: run on the comm stream and return a CUDA event.
+            async_finish: run on the comm stream and return a MoonEPHandle.
             local_gate_weight / local_up_weight / local_down_weight:
-                [epn, H, H'] contiguous local expert weights, where epn=E/R.
-                bf16 for unquantized experts, uint8 for packed MXFP4.
+                Contiguous [num_local_experts, I, H] gate/up and [num_local_experts, H, I] down.
+                MXFP4 packs the last dimension by two.
+                BF16 for unquantized experts, uint8 for packed MXFP4, or FP8 E4M3/E5M2 on RDMA.
             gate_prefetch_buffer / up_prefetch_buffer /
             down_prefetch_buffer:
-                [R, epn, H, H'] all-rank prefetch-buffer views, contiguous
-                within each rank with optional padding between ranks.
+                ExpertPool with local shape [epn, I, H] gate/up or [epn, H, I]
+                down.
             local_gate_scale / local_up_scale / local_down_scale:
-                optional [epn, ...] contiguous local block-scale tensors.
+                optional [num_local_experts, ...] contiguous local block-scale tensors.
             gate_scale_prefetch_buffer / up_scale_prefetch_buffer /
             down_scale_prefetch_buffer:
-                optional [R, epn, ...] all-rank scale-buffer views with the
-                same rank-contiguous layout (each pool has its own stride).
+                Optional ExpertPools with local shape [ceil(E/R), *local_scale.shape[1:]]
+                for each projection.
 
         Returns:
-            None in synchronous mode, or the comm-stream CUDA event when
+            None in synchronous mode, or a ``MoonEPHandle`` when
             ``async_finish=True``.
 
         Kept separate from ``dispatch`` so the plan-reuse path (combine bwd)
-        can skip re-prefetching. Calling this after
-        ``dispatch(async_finish=True)`` preserves stream ordering, and the
-        returned event also covers the queued dispatch.
+        can skip re-prefetching. Async dispatch and prefetch run in order on the
+        comm stream. Keep both handles and wait on each at the consumer boundary
+        to release each operation's inputs.
         """
         ctx = self._require_ctx()
 
         assert isinstance(plan, MoonEPCommPlan), "Buffer.prefetch_weight: plan is required"
-        R = int(ctx['R'])
-        epn = int(ctx['E']) // R
-        local_weights = (local_gate_weight, local_up_weight, local_down_weight)
-        prefetch_buffers = (
-            gate_prefetch_buffer,
-            up_prefetch_buffer,
-            down_prefetch_buffer,
+        plan._check_expert_layout(ctx)
+        sources, pools = self._validate_expert_pairs(
+            ctx, self._expert_layout.weight,
+            (local_gate_weight, local_up_weight, local_down_weight),
+            (gate_prefetch_buffer, up_prefetch_buffer, down_prefetch_buffer), "weight",
         )
-        assert all(t is not None for t in (*local_weights, *prefetch_buffers)), \
-            "prefetch_weight tensors must be provided together"
-        for local, pool in zip(local_weights, prefetch_buffers, strict=True):
-            assert local.dtype in _ELEM_TYPES, \
-                f"prefetch_weight: unsupported weight dtype {local.dtype}"
-            assert local.is_contiguous()
-            assert local.ndim == 3 and int(local.shape[0]) == epn
-            assert pool.dtype == local.dtype and _validate_rank_strided_pool(pool)
-            assert pool.ndim == 4 and tuple(pool.shape[:2]) == (R, epn)
-            assert tuple(pool.shape[2:]) == tuple(local.shape[1:])
-            assert pool.device == local.device
-        weight_prefetch_args = (local_weights, prefetch_buffers)
 
-        local_scales = (local_gate_scale, local_up_scale, local_down_scale)
-        scale_prefetch_buffers = (
-            gate_scale_prefetch_buffer,
-            up_scale_prefetch_buffer,
-            down_scale_prefetch_buffer,
-        )
-        if any(t is not None for t in (*local_scales, *scale_prefetch_buffers)):
-            assert all(t is not None for t in (*local_scales, *scale_prefetch_buffers)), \
-                "prefetch_weight scales must be provided together"
-            for local, pool in zip(
-                local_scales, scale_prefetch_buffers, strict=True,
-            ):
-                assert local.is_contiguous()
-                assert local.ndim >= 2 and int(local.shape[0]) == epn
-                assert pool.dtype == local.dtype and _validate_rank_strided_pool(pool)
-                assert pool.ndim == local.ndim + 1
-                assert tuple(pool.shape[:2]) == (R, epn)
-                assert tuple(pool.shape[2:]) == tuple(local.shape[1:])
-                assert pool.device == local.device
-            scale_prefetch_args = tuple(zip(
-                local_scales, scale_prefetch_buffers, strict=True,
-            ))
-        else:
-            scale_prefetch_args = None
+        scale_sources = (local_gate_scale, local_up_scale, local_down_scale)
+        scale_pools = (gate_scale_prefetch_buffer, up_scale_prefetch_buffer, down_scale_prefetch_buffer)
+        scale = self._expert_layout.scale
+        if scale is not None:
+            scale_sources, scale_pools = self._validate_expert_pairs(ctx, scale, scale_sources, scale_pools, "scale")
+            sources += scale_sources
+            pools += scale_pools
+        elif any(t is not None for t in (*scale_sources, *scale_pools)):
+            raise ValueError("scale tensors require a scale ExpertSpec at Buffer construction")
 
-        if not async_finish:
-            self._run_prefetch_weight_on_current_stream(
-                ctx,
-                plan.experts_to_copy,
-                weight_prefetch_args,
-                scale_prefetch_args,
-            )
-            return None
-
-        main_stream = torch.cuda.current_stream()
-        comm = self._comm_stream
-        assert comm is not None, "MoonEP Buffer communication stream is not initialized"
-
-        self._record_streams(
-            (
-                plan.experts_to_copy,
-                *local_weights,
-                *prefetch_buffers,
-                *(local_scales if scale_prefetch_args else ()),
-                *(scale_prefetch_buffers if scale_prefetch_args else ()),
-            ),
-            comm,
-        )
-        input_ready = main_stream.record_event()
-        comm.wait_event(input_ready)
-
-        with torch.cuda.stream(comm):
-            self._run_prefetch_weight_on_current_stream(
-                ctx,
-                plan.experts_to_copy,
-                weight_prefetch_args,
-                scale_prefetch_args,
-            )
-            done = comm.record_event()
-
-        return done
+        return self._launch(async_finish, self._run_prefetch_weight_on_current_stream, ctx, plan, sources, pools)
 
     def combine(
         self,
@@ -989,7 +1262,6 @@ class Buffer:
         hidden_nvsh: torch.Tensor | None = None,
         route_weights_nvs: torch.Tensor | None = None,
         async_finish: bool = False,
-        inter_rank_sync: bool = True,
         *,
         zero_copy: bool = False,
         router_weights_zero_copy: bool = False,
@@ -998,18 +1270,19 @@ class Buffer:
         back to token-major [S, H].
 
         Also serves as dispatch bwd: combining ``grad_hidden_nvsh`` sums each
-        token's K dispatched grad copies back to its token-major grad.
+        token's K dispatched grad copies back to its token-major grad. All ranks
+        synchronize on the execution stream before staging expert outputs.
 
         Args:
             plan: MoonEPCommPlan returned by ``dispatch``.
             hidden_nvsh: [NvS, H] bf16 expert outputs in physical VM group
                 order.
-            route_weights_nvs: [NvS] fp32, optional; pass the
-                dispatch-returned weights to also gather them back to
-                token-major.
-            async_finish: run on the comm stream and return a CUDA event.
-            inter_rank_sync: run a CuTe DSL rank sync before staging
-                (default True).
+            route_weights_nvs: [NvS] fp32, optional. Passing a tensor supplies
+                this rank's expert-slot weights and requests a token-major
+                result. On each call, all ranks must pass a tensor or all
+                must pass None, even ranks with zero quota. This choice
+                does not affect the hidden sum.
+            async_finish: run on the comm stream and return a MoonEPHandle.
             zero_copy: ``hidden_nvsh`` must be exactly the view returned by a
                 ``zero_copy=True`` dispatch — the caller's FFN writes its
                 output in place on the shard and no boundary copy is performed
@@ -1021,23 +1294,25 @@ class Buffer:
                 an ordinary tensor that is copied into the shard first.
 
         Returns:
-            ``(hidden_sh, route_weights_sk, event)``:
+            ``(hidden_sh, route_weights_sk, handle)``:
 
             - hidden_sh: [S, H] bf16 combined token-major output, allocated
               by MoonEP.
             - route_weights_sk: [S, K] fp32 gathered routing weights, or None
               when ``route_weights_nvs`` is None.
-            - event: comm-stream CUDA event when ``async_finish=True``, else
+            - handle: ``MoonEPHandle`` when ``async_finish=True``, else
               None.
         """
         ctx = self._require_ctx()
 
         assert isinstance(plan, MoonEPCommPlan), "Buffer.combine: plan is required"
+        plan._check_expert_layout(ctx)
 
         assert hidden_nvsh is not None
         assert hidden_nvsh.dtype == torch.bfloat16
         assert hidden_nvsh.is_contiguous()
         assert tuple(hidden_nvsh.shape) == (int(ctx['NvS']), int(ctx['H']))
+        assert hidden_nvsh.data_ptr() % 16 == 0
         if route_weights_nvs is not None:
             assert route_weights_nvs.dtype == torch.float32
             assert route_weights_nvs.is_contiguous()
@@ -1071,51 +1346,24 @@ class Buffer:
             if route_weights_nvs is not None else None
         )
 
-        if not async_finish:
-            self._run_combine_on_current_stream(
-                ctx,
-                hidden_sh,
-                plan,
-                hidden_nvsh,
-                route_weights_nvs,
-                route_weights_sk,
-                inter_rank_sync=inter_rank_sync,
-                zero_copy=zero_copy,
-                router_weights_zero_copy=router_weights_zero_copy,
-            )
-            return hidden_sh, route_weights_sk, None
-
-        main_stream = torch.cuda.current_stream()
-        comm = self._comm_stream
-        assert comm is not None, "MoonEP Buffer communication stream is not initialized"
-
-        self._record_streams(
+        # Detach returned outputs inside the handle so storing the handle on an
+        # autograd.Function ctx cannot close a cycle through output.grad_fn.
+        done = self._launch(
+            async_finish,
+            self._run_combine_on_current_stream,
+            ctx,
+            hidden_sh.detach() if async_finish else hidden_sh,
+            plan,
+            hidden_nvsh,
+            route_weights_nvs,
             (
-                hidden_sh,
-                *self._plan_runtime_tensors(plan),
-                hidden_nvsh,
-                route_weights_nvs,
-                route_weights_sk,
+                None
+                if route_weights_sk is None
+                else (route_weights_sk.detach() if async_finish else route_weights_sk)
             ),
-            comm,
+            zero_copy=zero_copy,
+            router_weights_zero_copy=router_weights_zero_copy,
         )
-        input_ready = main_stream.record_event()
-        comm.wait_event(input_ready)
-
-        with torch.cuda.stream(comm):
-            self._run_combine_on_current_stream(
-                ctx,
-                hidden_sh,
-                plan,
-                hidden_nvsh,
-                route_weights_nvs,
-                route_weights_sk,
-                inter_rank_sync=inter_rank_sync,
-                zero_copy=zero_copy,
-                router_weights_zero_copy=router_weights_zero_copy,
-            )
-            done = comm.record_event()
-
         return hidden_sh, route_weights_sk, done
 
     def reduce_grad(
@@ -1126,83 +1374,49 @@ class Buffer:
         local_gate_grad: torch.Tensor | None = None,
         local_up_grad: torch.Tensor | None = None,
         local_down_grad: torch.Tensor | None = None,
-        gate_reduce_buffer: torch.Tensor | None = None,
-        up_reduce_buffer: torch.Tensor | None = None,
-        down_reduce_buffer: torch.Tensor | None = None,
-    ):
+        gate_reduce_buffer: ExpertPool | None = None,
+        up_reduce_buffer: ExpertPool | None = None,
+        down_reduce_buffer: ExpertPool | None = None,
+    ) -> MoonEPHandle | None:
         """Reduce duplicated experts' weight grads back to their home ranks
         (dispatch bwd, weight side).
 
-        Each rank remote-reads the prefetch-slot grads of its own experts
-        from every rank's reduce buffer, accumulates them into its local
-        grad rows, then zeros its own consumed slots for the next
+        Write replica gradients through ``pool.local`` or a compute alias of its
+        shareable handle. Both NVLink and RDMA use the unified scatter-broadcast
+        rail plan with an in-domain entry rendezvous to return FP32 partials to
+        each expert owner, accumulate into the existing owner gradient, and
+        clear the consumed local slots before they can be reused by the next
         microbatch.
 
         Args:
             plan: MoonEPCommPlan returned by ``dispatch``.
-            async_finish: run on the comm stream and return a CUDA event.
+            async_finish: run on the comm stream and return a MoonEPHandle.
             local_gate_grad / local_up_grad / local_down_grad:
-                [epn, H, H'] fp32 contiguous local parameter grads.
+                Contiguous FP32 gradients with num_local_experts gate/up/down rows.
             gate_reduce_buffer / up_reduce_buffer / down_reduce_buffer:
-                [R, epn, H, H'] fp32 — all R ranks' reduce buffers mapped as
-                one view, contiguous within each rank with optional rank padding.
+                ExpertPools with local shape [ceil(E/R), *local_grad.shape[1:]] for
+                each projection.
 
         Returns:
-            None in synchronous mode, or the comm-stream CUDA event when
+            None in synchronous mode, or a ``MoonEPHandle`` when
             ``async_finish=True``.
 
-        Kept separate from ``combine``; running on the shared comm stream
-        keeps the Buffer's barrier/meta resources serialized. The caller
-        must ensure all ranks' reduce-buffer writes are visible to remote
-        TMA reads and prior reductions' clears have completed before buffer
-        reuse.
+        Kept separate from ``combine``; the shared comm stream serializes
+        the Buffer's resources. Gradient production must precede this call
+        on the current stream. Wait on the returned handle before consuming
+        gradients or reusing temporary pools.
         """
         ctx = self._require_ctx()
 
-        R = int(ctx['R'])
-        epn = int(ctx['E']) // R
+        gradient = self._expert_layout.grad
+        if gradient is None:
+            raise ValueError("reduce_grad requires grad=ExpertSpec(torch.float32); this Buffer is configured for inference")
+        if not isinstance(plan, MoonEPCommPlan):
+            raise TypeError("Buffer.reduce_grad requires the dispatch plan")
+        plan._check_expert_layout(ctx)
         local_grads = (local_gate_grad, local_up_grad, local_down_grad)
-        reduce_buffers = (
-            gate_reduce_buffer,
-            up_reduce_buffer,
-            down_reduce_buffer,
+        reduce_buffers = (gate_reduce_buffer, up_reduce_buffer, down_reduce_buffer)
+        local_grads, reduce_buffers = self._validate_expert_pairs(ctx, gradient, local_grads, reduce_buffers, "gradient")
+        return self._launch(
+            async_finish, self._run_reduce_grad_on_current_stream, ctx, plan, (local_grads, reduce_buffers),
         )
-        assert all(t is not None for t in (*local_grads, *reduce_buffers)), \
-            "reduce_grad tensors must be provided together"
-        assert isinstance(plan, MoonEPCommPlan), "Buffer.reduce_grad: plan is required"
-        for local, pool in zip(local_grads, reduce_buffers, strict=True):
-            assert local.dtype == torch.float32 and local.is_contiguous()
-            assert local.ndim == 3 and int(local.shape[0]) == epn
-            assert pool.dtype == torch.float32 and _validate_rank_strided_pool(pool)
-            assert pool.ndim == 4 and tuple(pool.shape[:2]) == (R, epn)
-            assert tuple(pool.shape[2:]) == tuple(local.shape[1:])
-            assert pool.device == local.device
-        grad_reduce_args = (local_grads, reduce_buffers)
-
-        if not async_finish:
-            self._run_reduce_grad_on_current_stream(
-                ctx,
-                plan.experts_to_copy,
-                grad_reduce_args,
-            )
-            return None
-
-        main_stream = torch.cuda.current_stream()
-        comm = self._comm_stream
-        assert comm is not None, "MoonEP Buffer communication stream is not initialized"
-
-        self._record_streams(
-            (plan.experts_to_copy, *local_grads, *reduce_buffers), comm,
-        )
-        input_ready = main_stream.record_event()
-        comm.wait_event(input_ready)
-
-        with torch.cuda.stream(comm):
-            self._run_reduce_grad_on_current_stream(
-                ctx,
-                plan.experts_to_copy,
-                grad_reduce_args,
-            )
-            done = comm.record_event()
-
-        return done

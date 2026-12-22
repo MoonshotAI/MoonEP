@@ -1,20 +1,26 @@
 """
 MoonEP Dispatch Epilogue — CuTe DSL implementation.
 
-In-place duplicate expansion on the local NVL shard after dispatch: for each
-duplicate group, the primary row (the only copy dispatch sent over NVLink) is
-staged once through smem and stored to every duplicate slot of the same
-shard. No user tensor is involved — the ``zero_copy=False`` boundary copies
-the whole shard afterwards with a plain ``tensor.copy_`` (master-style), and
-``zero_copy=True`` returns the shard view directly. Padding rows are already
-zero-filled by the dispatch zero warp (``plan.zero_fill_ranges``), and the
-per-topk route weights are already scattered by the dispatch consumer.
+BF16 uses a full-SM (``grid == num_sms_dedup == max_sms``, ``block == 1024``)
+register-tiled kernel that handles both:
+  - ``zero_copy=False`` (``hidden_out`` provided): fuses singleton/padding/tail
+    copy-out and duplicate-group fanout into one pass over HBM without using
+    Copy Engine (CE). Each unique row is read once and each output row is
+    written once.
+  - ``zero_copy=True`` (``hidden_out=None``): expands duplicate rows in place
+    on the local NVL shard.
 
-Runs entirely on local memory — no cross-rank communication; it must be
-launched after the dispatch kernel on the same stream (dispatch's exit
-cross_rank_barrier publishes the remote NVL writes it reads). Its outputs are
-consumed locally (GEMM) or published later by combine's entry barrier, so it
-needs no cross-rank barrier of its own.
+MXFP8 gathers each output row from its primary record directly into the two
+user tensors, restoring the tiled scale layout in the same pass.
+
+Both BF16 and MXFP8 optionally fuse the non-zero-copy routing-weights copy
+(``weights_buf_local -> weights_out``), eliminating all post-epilogue CE D2D
+copies.
+
+Runs entirely on local memory. Launch after dispatch on the same stream,
+after its NVLink or RDMA/LSA completion protocol publishes the final slots.
+Its outputs are consumed locally (GEMM) or published later by combine's
+entry barrier, so it needs no cross-rank barrier of its own.
 """
 
 import functools
@@ -24,315 +30,383 @@ import cuda.bindings.driver as cuda
 
 import cutlass
 import cutlass.cute as cute
-import cutlass.pipeline as pipeline
 import cutlass.utils as utils
 from cutlass import BFloat16, Int32, Int64
-from cutlass.cute.runtime import make_ptr
 
-from moonep._common import (
-    cp_async_bulk_g2s,
-    cp_async_bulk_s2g,
-    pdl_wait_predecessor,
+from . import mxfp8
+from ._dedup_copy import (
+    copy_flat_1to1,
+    copy_flat_vec_singletons,
+    copy_striped,
+    copy_weights,
+    load_vec,
+    prepare_weights_copy,
+    store_vec,
+    use_256b_access,
 )
+from ._common import griddepcontrol_wait
+from ._launch import compile_kernel, fake_tensor, is_pdl_supported
 from moonep.planning import MoonEPCommPlan
 
 
 # ============================================================================
-# Dispatch epilogue kernel
+# Dispatch epilogue kernels (BF16 full-SM & MXFP8 per-row)
 # ============================================================================
 
+class Mxfp8DispatchEpilogueKernel:
+    """MXFP8 per-row gather, tiled scale swizzle, and optional routing-weights copy."""
+
+    num_threads = 128
+
+    def __init__(self, H: int, NvS: int, *, copy_weights: bool = False, use_pdl: bool = False):
+        self.H = H
+        self.NvS = NvS
+        self.copy_weights = copy_weights
+        self.use_pdl = use_pdl
+        self.blocks, scale_cols = mxfp8.scale_shape(NvS, H)
+        self.scale_groups = scale_cols // 4
+        self.record_words = mxfp8.payload_bytes(H) // 4
+
+    @cute.jit
+    def __call__(
+        self,
+        hidden_buf_local: cute.Tensor,
+        primary_loffs: cute.Tensor,
+        data: cute.Tensor,
+        scales: cute.Tensor,
+        weights_dst: cute.Tensor,
+        weights_src: cute.Tensor,
+        stream: cuda.CUstream,
+    ):
+        self.kernel(hidden_buf_local, primary_loffs, data, scales, weights_dst, weights_src).launch(
+            grid=(self.blocks, 1, 1),
+            block=(self.num_threads, 1, 1),
+            stream=stream,
+            use_pdl=self.use_pdl,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        hidden: cute.Tensor,
+        primary_loffs: cute.Tensor,
+        data: cute.Tensor,
+        scales: cute.Tensor,
+        w_dst: cute.Tensor,
+        w_src: cute.Tensor,
+    ):
+        row = cute.arch.block_idx()[0]
+        tid = cute.arch.thread_idx()[0]
+        records = cute.recast_ptr(hidden.iterator, dtype=Int32)
+        output = cute.recast_ptr(data.iterator, dtype=Int32)
+        sf = cute.make_tensor(
+            cute.recast_ptr(scales.iterator, dtype=Int32),
+            cute.make_layout(cute.size(scales) // 4),
+        )
+        if cutlass.const_expr(self.use_pdl):
+            griddepcontrol_wait()
+
+        # Each CTA owns one output row. Duplicates only read their primary
+        # record, so no CTA depends on another CTA's output or its timing.
+        src = Int64(0)
+        if row < self.NvS:
+            if cutlass.const_expr(self.copy_weights):
+                if tid == 0:
+                    w_dst[row] = w_src[row]
+            src = Int64(primary_loffs[row]) * self.record_words
+            dst = Int64(row) * (self.H // 4)
+            vectors = cutlass.const_expr(self.H // 16)
+            for i in cutlass.range_constexpr((vectors + self.num_threads - 1) // self.num_threads):
+                v = i * self.num_threads + tid
+                if v < vectors:
+                    p = records + cute.assume(src + 4 * v, divby=4)
+                    q = output + cute.assume(dst + 4 * v, divby=4)
+                    regs = cute.make_rmem_tensor(4, Int32)
+                    cute.autovec_copy(cute.make_tensor(p, cute.make_layout(4)), regs)
+                    cute.autovec_copy(regs, cute.make_tensor(q, cute.make_layout(4)))
+
+        # The final 128-row tile can extend past the allocated token rows.
+        # Those CTAs only clear scale words, without reading a source record.
+        for g in cutlass.range(tid, self.scale_groups, self.num_threads):
+            word = Int32(0)
+            if row < self.NvS:
+                word = cute.arch.load(records + src + self.H // 4 + g, Int32)
+            sf[mxfp8.scale_word_offset(row, g, self.scale_groups)] = word
+
+
 class DispatchEpilogueKernel:
-    """Round-robin duplicate-group expansion on the local NVL shard.
+    """BF16 duplicate expansion and optional non-zero-copy output copy on the local NVL shard.
 
-    Two warps per CTA mirror the dispatch data path: warp 0 stages a batch of
-    ``B`` primary rows G2S into each smem pipeline stage (one mbarrier
-    handshake per batch), warp 1 stores every staged row S2G to all duplicate
-    slots of its group (the primary row is read from gmem exactly once
-    however many copies it fans out to).
-
-    The plan-owned dedup structures drive all work: ``dup_groups`` lists the
-    ``(primary_loff, dup_start, dup_n)`` headers, ``dup_loffs`` the compact
-    flat duplicate slots, and ``dup_counts[0]`` the valid ``dup_groups``
-    prefix length (read on device — no host synchronization).
-
-    Blocks take group batches round-robin (batch ``i`` = groups
-    ``[i*B, i*B+B)`` -> block ``i % num_sms``), so the launch grid must
-    equal ``num_sms``.
+    Launches at ``grid == num_sms`` (``max_sms``) and ``block == 1024``
+    (32 warps * 1024 B/warp = 32 KiB/SM in-flight):
+      - ``n_groups == 0`` (``copy_out=True``): flat contiguous 1:1 copy.
+      - ``H % 512 == 0`` (exact 1024 B multiples): 1024 B/warp register tiles
+        with lane-owned ``dup_loffs`` shuffle and a 4-byte SMEM CTA-local warp
+        queue. Round-robin assignment spreads fanout writes across SMs.
+      - Other ``H % 8 == 0`` widths: 100%-active 1D-vector-flattened copy/fanout.
     """
 
-    num_threads = 64
-    PRODUCER_WARP = 0
-    CONSUMER_WARP = 1
-
-    # Handshake amortization dominates and pipeline depth beyond 2 is
-    # measurably irrelevant, so pick the largest per-stage group batch B
-    # that still double-buffers.
-    _B_CANDIDATES = (32, 16, 8, 4, 2, 1)
-    _MIN_STAGES = 2
+    num_threads = 1024
 
     def __init__(
         self,
         H: int,
         NvS: int,
         num_sms: int,
-        smem_budget: int,
-        pdl_launch: bool,
+        *,
+        copy_out: bool = False,
+        copy_weights: bool = False,
+        use_256b: bool = True,
+        use_pdl: bool = False,
     ):
         self.H = H
         self.NvS = NvS
         self.num_sms = num_sms
-        self.pdl_launch = pdl_launch
-        self.B, self.stages = self._pick_geometry(H, smem_budget)
-        # Consumer reads the B batch headers with one lane each + shuffle.
-        assert self.B <= 32, "batch size B must fit in one warp"
-        if self.stages == 0:
-            raise RuntimeError(
-                f"dispatch epilogue: H={H} too large for per-block smem budget "
-                f"{smem_budget} B (need at least {self._smem_bytes(H, 2, 1)} B)"
-            )
-
-    @staticmethod
-    def _smem_bytes(H: int, stages: int, B: int) -> int:
-        # stage_smem (bf16, B rows x kStages deep) + 2 mbar i64 per stage
-        # (full+empty), padded like the dispatch kernel, plus 256 B cutlass
-        # headroom.
-        def _round_up(n: int, a: int) -> int:
-            return (n + a - 1) // a * a
-        return (
-            _round_up(stages * B * H * 2, 128)
-            + _round_up(stages * 2 * 8, 16)
-            + 256
-        )
-
-    @classmethod
-    def _pick_stages(cls, H: int, smem_budget: int, B: int) -> int:
-        for s in (16, 14, 12, 10, 8, 6, 4, 2):
-            if cls._smem_bytes(H, s, B) <= smem_budget:
-                return s
-        return 0
-
-    @classmethod
-    def _pick_geometry(cls, H: int, smem_budget: int) -> tuple[int, int]:
-        for b in cls._B_CANDIDATES:
-            s = cls._pick_stages(H, smem_budget, b)
-            if s >= cls._MIN_STAGES:
-                return b, s
-        return 1, cls._pick_stages(H, smem_budget, 1)
+        self.copy_out = copy_out
+        self.copy_weights = copy_weights
+        self.use_256b = use_256b and (H % 16 == 0)
+        self.use_pdl = use_pdl
+        self.vec_elems = 16 if self.use_256b else 8
+        self.is_flat_vec = (H % 512 != 0)
+        self.vecs_per_row = H // self.vec_elems
+        self.total_tiles = 1 if self.is_flat_vec else (H // 512)
+        self.smem_bytes = 0 if self.is_flat_vec else 16
 
     # ------------------------------------------------------------------ host
 
     @cute.jit
     def __call__(
         self,
-        hidden_buf_local_ptr: cute.Pointer,  # bf16 [NvS, H] local NVL shard
-        dup_groups_ptr: cute.Pointer,        # int32 [NvS, 3]
-        dup_loffs_ptr: cute.Pointer,         # int32 [NvS,]
-        dup_counts_ptr: cute.Pointer,        # int32 [2,]
+        dst: cute.Tensor,
+        hidden_buf_local: cute.Tensor,
+        dup_groups: cute.Tensor,
+        dup_loffs: cute.Tensor,
+        dup_counts: cute.Tensor,
+        singleton_loffs: cute.Tensor,
+        weights_dst: cute.Tensor,
+        weights_src: cute.Tensor,
         stream: cuda.CUstream,
     ):
-        H = cutlass.const_expr(self.H)
-        NvS = cutlass.const_expr(self.NvS)
-
-        hidden = cute.make_tensor(
-            hidden_buf_local_ptr,
-            cute.make_layout((NvS, H), stride=(Int64(H), Int64(1))),
-        )
-        dup_groups_tensor = cute.make_tensor(
-            dup_groups_ptr, cute.make_layout((NvS * 3,))
-        )
-        dup_loffs_tensor = cute.make_tensor(
-            dup_loffs_ptr, cute.make_layout((NvS,))
-        )
-        dup_counts_tensor = cute.make_tensor(
-            dup_counts_ptr, cute.make_layout((2,))
-        )
-
-        smem_bytes = self._smem_bytes(H, self.stages, self.B)
-
+        flat_groups = cute.make_tensor(dup_groups.iterator, cute.make_layout(self.NvS * 3))
         self.kernel(
-            hidden,
-            dup_groups_tensor,
-            dup_loffs_tensor,
-            dup_counts_tensor,
+            dst, hidden_buf_local, flat_groups, dup_loffs,
+            dup_counts, singleton_loffs, weights_dst, weights_src,
         ).launch(
             grid=(self.num_sms, 1, 1),
             block=(self.num_threads, 1, 1),
-            smem=smem_bytes,
+            smem=self.smem_bytes,
             stream=stream,
-            use_pdl=self.pdl_launch,
+            use_pdl=self.use_pdl,
         )
 
     # ----------------------------------------------------------------- kernel
 
+    @cute.jit
+    def _fanout_thread_vec(
+        self,
+        dst_ptr: cute.Pointer,
+        col: Int64,
+        primary: Int32,
+        dup_start: Int32,
+        dup_n: Int32,
+        dup_loffs: cute.Tensor,
+        val,
+    ):
+        H = cutlass.const_expr(self.H)
+        if cutlass.const_expr(self.copy_out):
+            store_vec(dst_ptr + Int64(primary) * Int64(H) + col, val)
+        k = Int32(0)
+        while k < dup_n:
+            s0 = dup_loffs[dup_start + k]
+            store_vec(dst_ptr + Int64(s0) * Int64(H) + col, val)
+            k += Int32(1)
+
+    @cute.jit
+    def _run_flat_vec(
+        self,
+        dst_ptr: cute.Pointer,
+        src_ptr: cute.Pointer,
+        dup_groups: cute.Tensor,
+        dup_loffs: cute.Tensor,
+        singleton_loffs: cute.Tensor,
+        n_singles: Int32,
+        n_groups: Int32,
+        tid: Int32,
+    ):
+        total_thr = cutlass.const_expr(self.num_sms * self.num_threads)
+        V = cutlass.const_expr(self.vecs_per_row)
+        H = cutlass.const_expr(self.H)
+
+        if cutlass.const_expr(self.copy_out):
+            copy_flat_vec_singletons(
+                dst_ptr, src_ptr, singleton_loffs, n_singles,
+                V, H, self.use_256b, total_thr, tid,
+            )
+
+        total_d_vecs = Int64(n_groups) * Int64(V)
+        if cutlass.const_expr(self.use_256b):
+            vi = Int64(tid)
+            while vi < total_d_vecs:
+                g = Int32(vi // Int64(V))
+                col = Int64(vi % Int64(V)) * Int64(16)
+                primary, dup_start, dup_n = dup_groups[g * 3], dup_groups[g * 3 + 1], dup_groups[g * 3 + 2]
+                x = load_vec(src_ptr + Int64(primary) * Int64(H) + col, True)
+                self._fanout_thread_vec(dst_ptr, col, primary, dup_start, dup_n, dup_loffs, x)
+                vi += Int64(total_thr)
+        else:
+            # Pair two 16-byte loads per thread to keep 32 KiB/SM in flight.
+            stride2 = Int64(total_thr * 2)
+            vi = Int64(tid)
+            while vi + Int64(total_thr) < total_d_vecs:
+                v0, v1 = vi, vi + Int64(total_thr)
+                g0, c0 = Int32(v0 // Int64(V)), Int64(v0 % Int64(V)) * Int64(8)
+                p0, ds0, dn0 = dup_groups[g0 * 3], dup_groups[g0 * 3 + 1], dup_groups[g0 * 3 + 2]
+                g1, c1 = Int32(v1 // Int64(V)), Int64(v1 % Int64(V)) * Int64(8)
+                p1, ds1, dn1 = dup_groups[g1 * 3], dup_groups[g1 * 3 + 1], dup_groups[g1 * 3 + 2]
+                x0 = load_vec(src_ptr + Int64(p0) * Int64(H) + c0, False)
+                x1 = load_vec(src_ptr + Int64(p1) * Int64(H) + c1, False)
+                self._fanout_thread_vec(dst_ptr, c0, p0, ds0, dn0, dup_loffs, x0)
+                self._fanout_thread_vec(dst_ptr, c1, p1, ds1, dn1, dup_loffs, x1)
+                vi += stride2
+            if vi < total_d_vecs:
+                g = Int32(vi // Int64(V))
+                col = Int64(vi % Int64(V)) * Int64(8)
+                primary, dup_start, dup_n = dup_groups[g * 3], dup_groups[g * 3 + 1], dup_groups[g * 3 + 2]
+                x = load_vec(src_ptr + Int64(primary) * Int64(H) + col, False)
+                self._fanout_thread_vec(dst_ptr, col, primary, dup_start, dup_n, dup_loffs, x)
+
     @cute.kernel
     def kernel(
         self,
-        hidden: cute.Tensor,
-        dup_groups_tensor: cute.Tensor,
-        dup_loffs_tensor: cute.Tensor,
-        dup_counts_tensor: cute.Tensor,
+        dst: cute.Tensor,
+        src: cute.Tensor,
+        dup_groups: cute.Tensor,
+        dup_loffs: cute.Tensor,
+        dup_counts: cute.Tensor,
+        singleton_loffs: cute.Tensor,
+        weights_dst: cute.Tensor,
+        weights_src: cute.Tensor,
     ):
-        H = cutlass.const_expr(self.H)
-        H_BYTES = cutlass.const_expr(H * 2)
-        stages = cutlass.const_expr(self.stages)
-        num_sms = cutlass.const_expr(self.num_sms)
-        B = cutlass.const_expr(self.B)
-
-        if cutlass.const_expr(self.pdl_launch):
-            pdl_wait_predecessor()
-
-        bidx, _, _ = cute.arch.block_idx()
+        bidx = cute.arch.block_idx()[0]
+        tidx = cute.arch.thread_idx()[0]
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+        lane = cute.arch.lane_idx()
+        tid = bidx * self.num_threads + tidx
+        total_thr = cutlass.const_expr(self.num_sms * self.num_threads)
+        H = cutlass.const_expr(self.H)
 
-        # ----- shared memory layout
-        smem = utils.SmemAllocator()
-        load_mbar = smem.allocate_array(Int64, num_elems=2 * stages)
-        stage_smem = smem.allocate_tensor(
-            BFloat16,
-            cute.make_ordered_layout((B, H, stages), order=(1, 0, 2)),
-            byte_alignment=128,
-        )
+        if cutlass.const_expr(not self.is_flat_vec):
+            smem = utils.SmemAllocator()
+            s_ctr = smem.allocate_array(Int32, num_elems=1)
+            if tidx == 0:
+                s_ctr[0] = Int32(0)
+            cute.arch.sync_threads()
 
-        # Load pipeline (TMA G2S):
-        #   Producer = warp 0 (1 effective thread, lane 0).
-        #   Consumer = warp 1 (1 effective thread, lane 0).
-        load_pipe = pipeline.PipelineTmaAsync.create(
-            barrier_storage=load_mbar,
-            num_stages=stages,
-            producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
-            consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
-            tx_count=0,
-        )
+        if cutlass.const_expr(self.use_pdl):
+            griddepcontrol_wait()
 
-        n_groups = dup_counts_tensor[0]
+        if cutlass.const_expr(self.copy_weights):
+            copy_weights(weights_dst, weights_src, self.NvS, total_thr, tid)
 
-        # ============================================
-        # Warp 0 — G2S producer: one primary row per pipeline stage
-        # ============================================
-        if warp_idx == self.PRODUCER_WARP:
-            load_state = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Producer, stages
+        dst_ptr = dst.iterator
+        src_ptr = src.iterator
+        n_groups = dup_counts[0]
+        n_dups = dup_counts[1]
+
+        if cutlass.const_expr(self.copy_out) and n_groups == Int32(0):
+            copy_flat_1to1(
+                dst_ptr, src_ptr, self.NvS * H,
+                self.num_sms, self.use_256b, warp_idx, lane,
             )
-            gi = Int32(bidx * B)
-            lane = cute.arch.lane_idx()
-            while gi < n_groups:
-                n = Int32(B)
-                if gi + n > n_groups:
-                    n = n_groups - gi
+        elif cutlass.const_expr(self.is_flat_vec):
+            n_singles = Int32(self.NvS) - n_groups - n_dups
+            self._run_flat_vec(dst_ptr, src_ptr, dup_groups, dup_loffs, singleton_loffs, n_singles, n_groups, tid)
+        elif n_groups > Int32(0):
+            warps_per_cta = cutlass.const_expr(self.num_threads // 32)
+            warp_id = bidx * warps_per_cta + warp_idx
+            total_warps = cutlass.const_expr(self.num_sms * warps_per_cta)
+            n_tiles = cutlass.const_expr(self.total_tiles)
+            vec_e = cutlass.const_expr(self.vec_elems)
+            tile_u = cutlass.const_expr(1 if self.use_256b else 2)
 
-                load_pipe.sync_object_empty.wait(
-                    load_state.index, load_state.phase
-                )
-                # cp.async.bulk is single-thread; only lane 0 issues it.
+            if cutlass.const_expr(self.copy_out):
+                n_singles = Int32(self.NvS) - n_groups - n_dups
+                total_s = n_singles * Int32(n_tiles)
+                for task in cutlass.range(warp_id, total_s, total_warps, unroll=1):
+                    s_idx = task // Int32(n_tiles)
+                    t = task % Int32(n_tiles)
+                    r = singleton_loffs[s_idx]
+                    off = Int64(r) * Int64(H) + Int64(t) * Int64(512) + Int64(lane * vec_e)
+                    copy_striped(dst_ptr + off, src_ptr + off, tile_u, self.use_256b)
+
+            # Round-robin SM assignment with a 4-byte SMEM CTA-local warp queue
+            # spreads scattered fanout writes across SMs and balances skewed
+            # dup_n across warps with zero global atomics.
+            total_d = n_groups * Int32(n_tiles)
+            cta_tasks = (
+                (total_d - bidx + Int32(self.num_sms - 1)) // Int32(self.num_sms)
+                if bidx < total_d else Int32(0)
+            )
+            done = cutlass.Boolean(False)
+            while not done:
+                loc = Int32(0)
                 if lane == 0:
-                    mbar = load_pipe.producer_get_barrier(load_state)
-                    cute.arch.mbarrier_arrive_and_expect_tx(mbar, n * H_BYTES)
-
-                    for idx in cutlass.range(n, unroll=1):
-                        loff = dup_groups_tensor[(gi + idx) * 3]
-                        g_row_int = (
-                            hidden.iterator + Int64(loff) * Int64(H)
-                        ).toint()
-                        s_row_int = (
-                            stage_smem.iterator + load_state.index * B * H + idx * H
-                        ).toint()
-                        cp_async_bulk_g2s(
-                            s_row_int.ir_value(),
-                            g_row_int.ir_value(),
-                            Int32(H_BYTES).ir_value(),
-                            mbar.toint().ir_value(),
-                        )
-                load_state.advance()
-                gi += Int32(num_sms * B)
-
-        # ============================================
-        # Warp 1 — S2G consumer: staged primary row -> every duplicate slot
-        # ============================================
-        elif warp_idx == self.CONSUMER_WARP:
-            use_state = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Consumer, stages
-            )
-            rel_state = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Consumer, stages
-            )
-
-            issued = Int32(0)
-            gi = Int32(bidx * B)
-            lane = cute.arch.lane_idx()
-            while gi < n_groups:
-                n = Int32(B)
-                if gi + n > n_groups:
-                    n = n_groups - gi
-
-                dup_start = Int32(0)
-                dup_n = Int32(0)
-                if lane < n:
-                    dup_start = dup_groups_tensor[(gi + lane) * 3 + 1]
-                    dup_n = dup_groups_tensor[(gi + lane) * 3 + 2]
-
-                load_pipe.consumer_wait(use_state)
-                for idx in cutlass.range(n, unroll=1):
-                    cur_dup_start = cute.arch.shuffle_sync(dup_start, Int32(idx))
-                    cur_dup_n = cute.arch.shuffle_sync(dup_n, Int32(idx))
-                    if lane == 0:
-                        s_row_int = (
-                            stage_smem.iterator + use_state.index * B * H + idx * H
-                        ).toint()
-                        for k in cutlass.range(cur_dup_n, unroll=1):
-                            slot = dup_loffs_tensor[cur_dup_start + k]
-                            g_dup_int = (
-                                hidden.iterator + Int64(slot) * Int64(H)
-                            ).toint()
-                            cp_async_bulk_s2g(
-                                s_row_int.ir_value(),
-                                g_dup_int.ir_value(),
-                                Int32(H_BYTES).ir_value(),
-                            )
-                if lane == 0:
-                    cute.arch.cp_async_bulk_commit_group()
-                use_state.advance()
-
-                # Throttle in-flight bulk_groups to <= STAGES-1.
-                if issued >= Int32(stages - 1):
-                    cute.arch.cp_async_bulk_wait_group(stages - 1)
-                    load_pipe.consumer_release(rel_state)
-                    rel_state.advance()
-                issued += Int32(1)
-                gi += Int32(num_sms * B)
-
-            # Drain the trailing in-flight stores.
-            cute.arch.cp_async_bulk_wait_group(0)
+                    loc = cute.arch.atomic_add(s_ctr, Int32(1), scope="cta")
+                loc = cute.arch.shuffle_sync(loc, Int32(0))
+                if loc >= cta_tasks:
+                    done = cutlass.Boolean(True)
+                else:
+                    task = loc * Int32(self.num_sms) + bidx
+                    g = task // Int32(n_tiles)
+                    t = task % Int32(n_tiles)
+                    primary, dup_start, dup_n = dup_groups[g * 3], dup_groups[g * 3 + 1], dup_groups[g * 3 + 2]
+                    my_slot = Int32(0)
+                    if lane < dup_n:
+                        my_slot = dup_loffs[dup_start + lane]
+                    col_off = Int64(t) * Int64(512) + Int64(lane * vec_e)
+                    src_p = src_ptr + Int64(primary) * Int64(H) + col_off
+                    if cutlass.const_expr(self.use_256b):
+                        x0 = load_vec(src_p, True)
+                        if cutlass.const_expr(self.copy_out):
+                            store_vec(dst_ptr + Int64(primary) * Int64(H) + col_off, x0)
+                        k = Int32(0)
+                        while k < dup_n:
+                            s0 = cute.arch.shuffle_sync(my_slot, k)
+                            store_vec(dst_ptr + Int64(s0) * Int64(H) + col_off, x0)
+                            k += Int32(1)
+                    else:
+                        x0 = load_vec(src_p, False)
+                        x1 = load_vec(src_p + 256, False)
+                        if cutlass.const_expr(self.copy_out):
+                            primary_ptr = dst_ptr + Int64(primary) * Int64(H) + col_off
+                            store_vec(primary_ptr, x0)
+                            store_vec(primary_ptr + 256, x1)
+                        k = Int32(0)
+                        while k < dup_n:
+                            s0 = cute.arch.shuffle_sync(my_slot, k)
+                            dup_ptr = dst_ptr + Int64(s0) * Int64(H) + col_off
+                            store_vec(dup_ptr, x0)
+                            store_vec(dup_ptr + 256, x1)
+                            k += Int32(1)
 
 
 # ============================================================================
 # Host launcher with per-shape compile cache
 # ============================================================================
 
-@functools.lru_cache(maxsize=None)
-def _max_smem_per_block_optin(device_index: int) -> int:
-    return torch.cuda.get_device_properties(device_index).shared_memory_per_block_optin
-
-
 def _check_epilogue_plan(
     ctx: dict,
     plan: MoonEPCommPlan,
-    dev: torch.device,
+    *,
+    is_mxfp8: bool,
 ) -> None:
     NvS = int(ctx['NvS'])
     assert isinstance(plan, MoonEPCommPlan)
     assert plan.NvS == NvS, f"plan.NvS must match ctx NvS={NvS}, got {plan.NvS}"
 
-    def _check_tensor(t: torch.Tensor, name: str, shape: tuple[int, ...]) -> None:
-        assert t.dtype == torch.int32 and t.is_contiguous(), \
-            f"{name} must be contiguous int32"
-        assert tuple(t.shape) == shape, \
-            f"{name} must be shape {shape}, got {tuple(t.shape)}"
-        assert t.device == dev, \
-            f"{name} must be on {dev}, got {t.device}"
-
-    _check_tensor(plan.dup_groups, "dup_groups", (NvS, 3))
-    _check_tensor(plan.dup_loffs, "dup_loffs", (NvS,))
-    _check_tensor(plan.dup_counts, "dup_counts", (2,))
+    fields = ('primary_loffs',) if is_mxfp8 else ('dup_groups', 'dup_loffs', 'dup_counts', 'singleton_loffs')
+    for name in fields:
+        assert getattr(plan, name).dtype == torch.int32, f"{name} must be int32"
 
 
 @functools.lru_cache(maxsize=None)
@@ -340,26 +414,45 @@ def _get_compiled(
     H: int,
     NvS: int,
     num_sms: int,
-    device_index: int,
-    pdl_launch: bool,
+    is_mxfp8: bool,
+    copy_out: bool,
+    copy_weights_flag: bool,
+    use_256b: bool,
+    use_pdl: bool,
 ):
-    smem_budget = _max_smem_per_block_optin(device_index) - 1024
+    w_sig = fake_tensor(Int32, (NvS,) if copy_weights_flag else (2,), assumed_align=4)
+    if is_mxfp8:
+        kernel = Mxfp8DispatchEpilogueKernel(
+            H=H, NvS=NvS, copy_weights=copy_weights_flag, use_pdl=use_pdl,
+        )
+        return compile_kernel(
+            kernel,
+            fake_tensor(BFloat16, (NvS, H), assumed_align=16),
+            fake_tensor(Int32, (NvS,)),
+            *mxfp8.signature(NvS, H),
+            w_sig,
+            w_sig,
+        )
     kernel = DispatchEpilogueKernel(
-        H=H, NvS=NvS, num_sms=num_sms, smem_budget=smem_budget,
-        pdl_launch=pdl_launch,
+        H=H,
+        NvS=NvS,
+        num_sms=num_sms,
+        copy_out=copy_out,
+        copy_weights=copy_weights_flag,
+        use_256b=use_256b,
+        use_pdl=use_pdl,
     )
-
-    bf16_ptr = make_ptr(BFloat16, 0, cute.AddressSpace.gmem, assumed_align=16)
-    i32_ptr = make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=16)
-    stream_arg = cuda.CUstream(0)
-
-    return cute.compile(
+    hidden_sig = fake_tensor(BFloat16, (NvS, H), assumed_align=32 if use_256b else 16)
+    return compile_kernel(
         kernel,
-        bf16_ptr,  # hidden_buf_local
-        i32_ptr,   # dup_groups
-        i32_ptr,   # dup_loffs
-        i32_ptr,   # dup_counts
-        stream_arg,
+        hidden_sig,
+        hidden_sig,
+        fake_tensor(Int32, (NvS, 3)),
+        fake_tensor(Int32, (NvS,)),
+        fake_tensor(Int32, (2,)),
+        fake_tensor(Int32, (NvS,)),
+        w_sig,
+        w_sig,
     )
 
 
@@ -367,49 +460,62 @@ def launch_dispatch_epilogue(
     ctx: dict,
     plan: MoonEPCommPlan,
     *,
-    pdl_launch: bool = False,
+    hidden_out: torch.Tensor | None = None,
+    mxfp8_out: tuple[torch.Tensor, torch.Tensor] | None = None,
+    weights_out: torch.Tensor | None = None,
 ):
-    """Expand duplicate rows in place on the local NVL shard.
+    """Expand duplicate rows in place, into ``hidden_out``, or into ``mxfp8_out``.
 
-    Must run after ``launch_dispatch`` on the same stream: dispatch's exit
-    cross_rank_barrier publishes the remote NVL writes this kernel reads.
-    Consumes the plan-owned ``dup_groups`` / ``dup_loffs`` / ``dup_counts``
-    written by a fresh dispatch builder (reuse paths pass the saved tensors
-    unchanged). Purely local — no cross-rank communication.
+    Optionally copies ``ctx['weights_buf_local']`` into ``weights_out`` in the
+    same kernel launch (eliminating any post-epilogue CE D2D copy).
+
+    Must run after dispatch on the same stream, after its transport-specific
+    completion protocol publishes the representative rows.
     """
+    assert not (hidden_out is not None and mxfp8_out is not None), \
+        "dispatch epilogue accepts at most one of hidden_out or mxfp8_out"
+
     H = int(ctx['H'])
     NvS = int(ctx['NvS'])
     num_sms = int(ctx['num_sms_dedup'])
-    dev = ctx['hidden_buf_local'].device
-    device_index = dev.index
+    src = ctx['hidden_buf_local']
+    device_index = src.device.index
 
-    assert ctx['H'] % 8 == 0, "H must be multiple of 8 for 16-B bulk-copy alignment"
-    assert ctx['hidden_buf_local'].dtype == torch.bfloat16 and \
-        ctx['hidden_buf_local'].is_contiguous()
-    assert ctx['hidden_buf_local'].is_cuda, "hidden_buf_local must be a CUDA tensor"
-    assert tuple(ctx['hidden_buf_local'].shape) == (NvS, H), \
-        f"hidden_buf_local must be shape ({NvS}, {H}), " \
-        f"got {tuple(ctx['hidden_buf_local'].shape)}"
+    assert H % 8 == 0, "H must be multiple of 8 for 16-B vector alignment"
     assert device_index is not None, "dispatch epilogue requires a CUDA device"
-    _check_epilogue_plan(ctx, plan, dev)
 
-    epilogue_compiled = _get_compiled(H, NvS, num_sms, device_index, bool(pdl_launch))
+    is_mxfp8 = mxfp8_out is not None
+    _check_epilogue_plan(ctx, plan, is_mxfp8=is_mxfp8)
+    if not is_mxfp8:
+        assert plan.K <= 32, (
+            "dispatch epilogue's lane-owned dup_loffs shuffle covers dup_count <= 31; "
+            f"got K={plan.K}"
+        )
 
-    hbf_local_ptr = make_ptr(BFloat16, ctx['hidden_buf_local'].data_ptr(),
-                             cute.AddressSpace.gmem, assumed_align=16)
-    dup_groups_ptr = make_ptr(Int32, plan.dup_groups.data_ptr(),
-                              cute.AddressSpace.gmem, assumed_align=16)
-    dup_loffs_ptr = make_ptr(Int32, plan.dup_loffs.data_ptr(),
-                             cute.AddressSpace.gmem, assumed_align=16)
-    dup_counts_ptr = make_ptr(Int32, plan.dup_counts.data_ptr(),
-                              cute.AddressSpace.gmem, assumed_align=8)
+    if hidden_out is not None:
+        assert hidden_out.is_cuda and hidden_out.device == src.device
+        assert hidden_out.dtype == torch.bfloat16 and hidden_out.is_contiguous()
+        assert tuple(hidden_out.shape) == (NvS, H)
+        assert hidden_out.data_ptr() % 16 == 0, "hidden_out must be 16-byte aligned"
+        dst = hidden_out
+        copy_out = hidden_out.data_ptr() != src.data_ptr()
+    else:
+        dst = src
+        copy_out = False
 
-    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
-
-    epilogue_compiled(
-        hbf_local_ptr,
-        dup_groups_ptr,
-        dup_loffs_ptr,
-        dup_counts_ptr,
-        stream,
+    copy_weights_flag, w_dst, w_src = prepare_weights_copy(
+        ctx, plan, weights_out, NvS=NvS, device=src.device, is_input=False,
     )
+    use_256b = False if is_mxfp8 else use_256b_access(H, device_index, src, dst)
+    use_pdl = is_pdl_supported(device_index)
+
+    epilogue_compiled = _get_compiled(
+        H, NvS, num_sms, is_mxfp8, copy_out, copy_weights_flag, use_256b, use_pdl,
+    )
+    if is_mxfp8:
+        epilogue_compiled(src, plan.primary_loffs, *mxfp8.byte_views(mxfp8_out), w_dst, w_src)
+    else:
+        epilogue_compiled(
+            dst, src, plan.dup_groups, plan.dup_loffs, plan.dup_counts, plan.singleton_loffs,
+            w_dst, w_src,
+        )

@@ -1,4 +1,4 @@
-"""Combine kernel correctness tests.
+"""NVLink combine kernel correctness tests.
 
 Run with:
     torchrun --nproc_per_node=8 -m pytest -s tests/test_combine.py
@@ -102,7 +102,7 @@ def _dispatch_inputs(ctx, case, rank, R, seed=0):
     expert_ids = _expert_ids_from_experts_to_copy(
         ctx, rank, cu_seqlens, experts_to_copy[rank]
     )
-    launch_dispatch(ctx, hidden, weights, plan, build_dedup_map=True)
+    launch_dispatch(ctx, hidden, weights, plan, build_plan=True)
     launch_dispatch_epilogue(ctx, plan)
     hidden_user = torch.empty_like(ctx["hidden_buf_local"])
     hidden_user.copy_(ctx["hidden_buf_local"])
@@ -177,12 +177,11 @@ def _per_expert_scale(buf, cu_seqlens, expert_ids):
 def _combine_global_reference(ctx, case, rank, R, hidden, dst, cu_seqlens,
                               experts_to_copy, expert_fn):
     nvs_stride = int(ctx["NvS"])
-    NvS_padded = int(ctx["NvS_padded"])
     all_hidden = gather_tensor(hidden.contiguous(), R)
     all_dst = gather_tensor(dst.reshape(case.S, case.K).contiguous(), R)
     all_cu = gather_tensor(cu_seqlens.contiguous(), R)
 
-    global_buf = torch.zeros(R, NvS_padded, case.H, dtype=torch.bfloat16,
+    global_buf = torch.zeros(R, nvs_stride, case.H, dtype=torch.bfloat16,
                              device="cuda")
     for src_r in range(R):
         for s in range(case.S):
@@ -222,6 +221,32 @@ def test_combine_identity_round_trip(dist_env, case):
     output, _ = _combine_full(ctx, case, plan, hidden_user)
     ref = (hidden.float() * case.K).to(torch.bfloat16)
     assert_close_all_ranks(f"{case.name} identity combine", output, ref, rank, R)
+
+
+@pytest.mark.parametrize("H", [8, 1088])
+def test_buffer_combine_partial_accumulator_round(dist_env, H):
+    rank, R = dist_env
+    case = KernelCase("partial_accumulator_round", S=65, K=4, epn=4, H=H, num_sms=8, min_R=2)
+    buffer = init_case(case, R)["_buffer"]
+    gen = torch.Generator(device="cuda").manual_seed(rank)
+    hidden = torch.randint(-8, 9, (case.S, H), device="cuda", generator=gen).bfloat16()
+    # Two slots on each of two ranks force both local duplicate reduction
+    # and cross-rank accumulation for every token.
+    k = torch.arange(case.K, device="cuda")
+    expert = (rank + k // 2) % R * case.epn + k % 2
+    topk = expert.expand(case.S, -1).int().contiguous()
+    tpe = torch.bincount(topk.flatten(), minlength=case.E(R)).int()
+    weights = (k + 1).expand(case.S, -1).float().contiguous()
+
+    dispatched, slot_weights, _, plan = buffer.dispatch(hidden, weights, topk, tpe)
+    assert_tensor_equal_all_ranks(
+        "duplicate routes per token", (plan.dst.view(case.S, case.K) < 0).sum(dim=1),
+        torch.full((case.S,), 2, device="cuda"), rank, R,
+    )
+    expert_out = dispatched * slot_weights.bfloat16()[:, None]
+    out, _, _ = buffer.combine(plan=plan, hidden_nvsh=expert_out)
+    expected = hidden * weights.sum(dim=1, keepdim=True).bfloat16()
+    assert_tensor_equal_all_ranks("partial round combine", out, expected, rank, R)
 
 
 @pytest.mark.parametrize("case", case_params(GLOBAL_REF_CASES))
@@ -327,11 +352,39 @@ def test_buffer_combine_async_gathers_weights(dist_env):
         route_weights_nvs=weights_user,
         async_finish=True,
     )
-    event.wait(torch.cuda.current_stream())
+    event.wait()
     torch.cuda.synchronize()
 
     assert_tensor_equal_all_ranks("async combine hidden", out, ref_out, rank, R)
     assert_tensor_equal_all_ranks("async combine weights", out_weights, weights, rank, R)
+
+
+def test_buffer_combine_zero_copy_retry_with_single_output_slot(dist_env, monkeypatch):
+    import moonep.combine as combine
+
+    rank, R = dist_env
+    case = KernelCase("zero_copy_retry", S=65, K=2, epn=2, H=512, num_sms=4,
+                      routing="duplicate_topk", token_padding=1)
+    buf = init_case(case, R)["_buffer"]
+    assert buf.combine_num_contexts == 0
+    hidden, weights, topk, counts = _random_inputs(case, rank, R)
+    values, slots, _, plan = buf.dispatch(hidden, weights, topk, counts, zero_copy=True)
+    before = values.clone()
+    geometry = combine.CombineKernel(case.H, R, case.S, case.K, plan.NvS, case.num_sms, True, 232_448)
+    minimum = geometry._smem_bytes(case.H, 2, lanes=1, stages_o=1)
+
+    # Use a small row to exercise the exact wide-row SMEM boundary on every GPU.
+    # Bypass the compile cache so the artificial budget stays local to this test.
+    monkeypatch.setattr(combine, "_get_compiled", combine._get_compiled.__wrapped__)
+    monkeypatch.setattr(combine, "_max_smem_per_block_optin", lambda _: minimum + 1024 - 1)
+    with pytest.raises(RuntimeError, match="smem budget"):
+        buf.combine(plan, values, slots, zero_copy=True)
+    assert_tensor_equal_all_ranks("input after rejected combine", values, before, rank, R)
+
+    monkeypatch.setattr(combine, "_max_smem_per_block_optin", lambda _: minimum + 1024)
+    output, gathered, _ = buf.combine(plan, values, slots, zero_copy=True)
+    assert_tensor_equal_all_ranks("combine retry", output, hidden * case.K, rank, R)
+    assert_tensor_equal_all_ranks("combine retry weights", gathered, weights, rank, R)
 
 
 @pytest.mark.parametrize("case", case_params(LARGE_COMBINE_CASES))
@@ -351,7 +404,7 @@ def test_combine_rejects_bad_inputs(dist_env):
     from moonep.combine import launch_combine
 
     rank, R = dist_env
-    case = KernelCase("bad_inputs", S=4, K=2, epn=2, H=128, num_sms=1)
+    case = KernelCase("bad_inputs", S=4, K=2, epn=2, H=128, num_sms=4)
     ctx = init_case(case, R)
     buffer = ctx["_buffer"]
     _hidden, _weights, dst, _cu, _expert_ids, plan, hidden_user, _weights_user = _dispatch_inputs(
@@ -373,7 +426,7 @@ def test_combine_rejects_bad_inputs(dist_env):
                 case.S, case.K, dtype=torch.float32, device="cuda"
             ),
         )
-    with pytest.raises(AssertionError, match="output_sk"):
+    with pytest.raises(ValueError, match="output_sk"):
         bad_output_sk = torch.empty(case.S, case.K, dtype=torch.bfloat16,
                                     device="cuda")
         launch_combine(ctx, output, dst, output_sk=bad_output_sk)

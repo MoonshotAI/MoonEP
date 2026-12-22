@@ -22,14 +22,18 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.pipeline as pipeline
 import cutlass.utils as utils
-from cutlass import BFloat16, Float32, Int32, Int64
-from cutlass.cute.runtime import make_ptr
+from cutlass import BFloat16, Float32, Int32, Int64, Uint32
+import nccl.core.device.cute as nccl_cute
 
+from ._launch import compile_kernel, fake_tensor, is_pdl_supported
+from .nccl_ffi import as_comm, as_window, check_dynamic_smem, fake_comm
 from moonep._common import (
+    atom_add_relaxed_gpu_s32,
     cp_async_bulk_g2s as _cp_async_bulk_g2s,
     cp_async_bulk_s2g as _cp_async_bulk_s2g,
-    cross_rank_barrier,
-    pdl_wait_predecessor,
+    grid_sync,
+    griddepcontrol_wait,
+    named_barrier_sync,
 )
 
 
@@ -41,14 +45,17 @@ class CombineKernel:
     """3-stage warp-specialized combine.
 
     Layout:
-      - 6 warps per CTA: 1 G2S producer (warp 0), 4 fp32 ACC consumers
-        (warps 1-4), 1 S2G consumer (warp 5).
-      - Load pipeline (PipelineTmaAsync, kStagesL stages) hands one bf16 row
-        at a time to the ACC warps. kStagesL is auto-picked at JIT time.
-      - Output pipeline (PipelineAsync, 2 stages, fixed) hands the bf16 output
-        row to warp 5, which TMA-stores it back to gmem.
-      - The 4 ACC warps share a NamedBarrier (id=0) for sub-block sync without
-        stalling G2S/S2G.
+      - 1, 2, or 4 independent lanes per CTA, each with 1 G2S producer, 2 or 4
+        fp32 ACC consumers (4 warps for 1-2 lanes; 2 warps for 4 lanes on
+        small H), and 1 S2G consumer, plus optional shared weight gather warps.
+      - Each lane's G2S warp dynamically steals token chunks from a persistent
+        work counter and forwards chunk base offsets to its ACC warps and
+        S2G warp through a per-lane SMEM chunk ring (CHUNK_STAGES entries).
+      - Load pipeline (PipelineTmaAsync, stages_l stages per lane) hands one bf16
+        row at a time to the lane's ACC warps. stages_l is auto-picked at JIT time.
+      - Output pipeline (PipelineAsync, 1 or 2 stages per lane) hands the bf16
+        output row to the lane's S2G warp, which TMA-stores it back to gmem.
+      - Each lane's ACC warps synchronize on named barrier ``8 + lane``.
 
     Dedup contract: non-negative ``dst`` entries pull one NVL row and
     accumulate it. Negative entries encode the same raw destination as
@@ -60,8 +67,10 @@ class CombineKernel:
     at combine entry before remote rows are consumed.
     """
 
-    ACC_THREADS = 128             # warps 1..4
     STAGES_O = 2
+    CHUNK_STAGES = 4
+    MIN_STAGES = 2
+    MAX_STAGES = 16
 
     def __init__(
         self,
@@ -70,54 +79,101 @@ class CombineKernel:
         S: int,
         K: int,
         NvS: int,
-        NvS_padded: int,
-        meta_stride: int,
         num_sms: int,
         with_weights: bool,
         smem_budget: int,
-        pdl_launch: bool,
+        multicast: bool = False,
+        use_pdl: bool = False,
     ):
+        self.use_pdl = use_pdl
         self.H = H
         self.R = R
         self.S = S
         self.K = K
         self.NvS = NvS
-        self.NvS_padded = NvS_padded
-        self.meta_stride = meta_stride
         self.num_sms = num_sms
         self.with_weights = with_weights
-        self.pdl_launch = pdl_launch
-        self.stages_l = self._pick_stages_l(H, smem_budget)
-        self.num_warps = 6 if not with_weights else 7
+        self.multicast = multicast
+        # Pack up to 4 independent G2S/ACC/S2G lanes per CTA on compact hidden
+        # sizes (512 <= H <= 2048) whenever 4 lanes keep >= 8 load
+        # stages each (trading 4 -> 2 ACC warps per lane to stay within 20 warps).
+        # Otherwise pack 2 lanes whenever each keeps >= 4 load stages; when
+        # dual-lane SMEM is tight (< 8 load stages/lane), trade one
+        # output stage (2 -> 1) for an extra remote G2S stage per lane.
+        self.lanes = 1
+        self.acc_warps = 4
+        self.stages_o = self.STAGES_O
+        s_l4 = (
+            self._pick_stages_l(H, smem_budget, lanes=4, stages_o=self.STAGES_O)
+            if 512 <= H <= 2048
+            else 0
+        )
+        if s_l4 >= 8:
+            self.lanes = 4
+            self.acc_warps = 2
+            self.stages_l = s_l4
+        else:
+            s_o2 = self._pick_stages_l(H, smem_budget, lanes=2, stages_o=self.STAGES_O)
+            if s_o2 >= 4:
+                self.lanes = 2
+                s_o1 = self._pick_stages_l(H, smem_budget, lanes=2, stages_o=1)
+                if s_o2 < 8 and s_o1 > s_o2:
+                    self.stages_o, self.stages_l = 1, s_o1
+                else:
+                    self.stages_l = s_o2
+            else:
+                self.stages_l = self._pick_stages_l(H, smem_budget, lanes=1, stages_o=self.stages_o)
+                if not self.stages_l:
+                    # The chunk queue can push a wide row just over the limit.
+                    # Keep two input stages and recycle each output after its S2G read.
+                    self.stages_o = 1
+                    self.stages_l = self._pick_stages_l(H, smem_budget, lanes=1, stages_o=1)
+        self.acc_threads = 32 * self.acc_warps
+        self.lane_warps = self.acc_warps + 2  # 1 G2S + acc_warps ACC + 1 S2G
+        self.weight_warp = self.lanes * self.lane_warps
+        # Use extra warps for random 4-byte peer weight gathers when the SM
+        # budget is small and each CTA has more work.
+        self.weight_warps = (4 if num_sms <= 16 else 2) if with_weights else 0
+        self.num_warps = self.weight_warp + self.weight_warps
         self.num_threads = 32 * self.num_warps
+        vgrid = self.num_sms * self.lanes
+        self.chunk = min(4, max(1, S // max(1, vgrid * 8)))
         if self.stages_l == 0:
             raise RuntimeError(
                 f"combine: H={H} too large for per-block smem budget "
                 f"{smem_budget} B (need at least "
-                f"{self._smem_bytes(H, 2)} B)"
+                f"{self._smem_bytes(H, self.MIN_STAGES, lanes=1, stages_o=self.stages_o)} B)"
             )
 
-    @classmethod
-    def _smem_bytes(cls, H: int, stages_l: int) -> int:
-        # stage_smem (bf16, kStagesL deep) + out_smem (bf16, STAGES_O deep)
-        # + 2 mbarriers per stage for the load pipe and the out pipe.
+    def _smem_bytes(
+        self, H: int, stages_l: int, lanes: int | None = None, stages_o: int | None = None,
+    ) -> int:
+        # Mirror SmemAllocator order and alignments in kernel().
         # The fp32 accumulator lives entirely in registers — no smem cost.
-        # Pad each tensor to 128 B for the byte_alignment we ask SmemAllocator
-        # for, plus 256 B headroom for any internal cutlass-allocated state.
-        def _round_up(n: int, a: int) -> int:
+        if lanes is None:
+            lanes = self.lanes
+        if stages_o is None:
+            stages_o = self.stages_o
+        def _align(n: int, a: int) -> int:
             return (n + a - 1) // a * a
-        return (
-            _round_up(stages_l * H * 2, 128)
-            + _round_up(cls.STAGES_O * H * 2, 128)
-            + _round_up(stages_l * 2 * 8, 16)
-            + _round_up(cls.STAGES_O * 2 * 8, 16)
-            + 256
-        )
+        offset = lanes * stages_l * 2 * 8                          # load_mbar
+        offset += lanes * stages_o * 2 * 8                         # out_mbar
+        offset += lanes * self.CHUNK_STAGES * 2 * 8                # chunk_mbar
+        offset = _align(offset, 16) + lanes * self.CHUNK_STAGES * 4  # chunk_base
+        offset = _align(offset, 16) + self.R * 8                   # hidden_peer_bases
+        if self.with_weights:
+            offset = _align(offset, 16) + self.R * 8               # meta_peer_bases
+        offset = _align(offset, 128) + lanes * stages_l * H * 2    # stage_smem
+        offset = _align(offset, 128) + lanes * stages_o * H * 2    # out_smem
+        return offset
 
-    @classmethod
-    def _pick_stages_l(cls, H: int, smem_budget: int) -> int:
-        for s in (16, 14, 12, 10, 8, 6, 4, 2):
-            if cls._smem_bytes(H, s) <= smem_budget:
+    def _pick_stages_l(
+        self, H: int, smem_budget: int, lanes: int = 1, stages_o: int | None = None,
+    ) -> int:
+        if stages_o is None:
+            stages_o = self.STAGES_O
+        for s in range(self.MAX_STAGES, self.MIN_STAGES - 1, -1):
+            if self._smem_bytes(H, s, lanes=lanes, stages_o=stages_o) <= smem_budget:
                 return s
         return 0
 
@@ -126,392 +182,446 @@ class CombineKernel:
     @cute.jit
     def __call__(
         self,
-        # Tensors / pointers
-        output_ptr: cute.Pointer,        # bf16 [S, H]
-        output_sk_ptr: cute.Pointer,     # int32 view of fp32 [S, K] (or placeholder)
-        hidden_ptr: cute.Pointer,        # bf16 [R*NvS_padded, H]
-        meta_ptr: cute.Pointer,          # int32 [R*meta_chunk_padded]
-        dst_ptr: cute.Pointer,           # int32 [N=S*K]
-        bar_ptr: cute.Pointer,           # int32 [1] grid barrier counter
+        comm,
+        # Tensors
+        output: cute.Tensor,        # bf16 [S, H]
+        output_sk: cute.Tensor,     # fp32 [S, K] (or placeholder)
+        hidden_window: Int64,       # NCCL window handle for bf16 [NvS, H]
+        meta_window: Int64,         # NCCL window handle for int32 meta
+        dst: cute.Tensor,           # int32 [N=S*K]
+        bar: cute.Tensor,           # int32 [1] grid barrier counter
+        work_counter: cute.Tensor,  # int32 [1] dynamic chunk work counter
         # Scalars
-        rank: Int32,
         weights_off: Int32,
-        barrier_off: Int32,
         stream: cuda.CUstream,
     ):
         H = cutlass.const_expr(self.H)
         stages_l = cutlass.const_expr(self.stages_l)
         S = cutlass.const_expr(self.S)
         K = cutlass.const_expr(self.K)
-        NvS_padded = cutlass.const_expr(self.NvS_padded)
-        meta_stride = cutlass.const_expr(self.meta_stride)
-        R = cutlass.const_expr(self.R)
 
-        # 2-D row-major views with int64 stride. R*NvS_padded*H can exceed 2^31
-        # in production, so the row-offset arithmetic `srow * H` must be
-        # evaluated as int64. The C++ port does the same with
-        # `make_shape((int64_t)R * NvS_padded, H64)`.
-        in_rows = R * NvS_padded
         H64 = cutlass.Int64(H)
-        gmem_in = cute.make_tensor(
-            hidden_ptr,
-            cute.make_layout((in_rows, H), stride=(H64, cutlass.Int64(1))),
-        )
         gmem_out = cute.make_tensor(
-            output_ptr,
+            output.iterator,
             cute.make_layout((S, H), stride=(H64, cutlass.Int64(1))),
         )
 
-        # No atoms needed: producer/consumer issue cp.async.bulk via inline asm.
-
-        # dst / meta stay as plain global tensors (read with normal loads).
-        dst_tensor = cute.make_tensor(
-            dst_ptr, cute.make_layout((S * K,))
-        )
-        meta_tensor = cute.make_tensor(
-            meta_ptr, cute.make_layout((R * meta_stride,))
-        )
-        # output_sk: when with_weights=False the kernel never reads it; the
-        # caller passes a placeholder. We only need a sized tensor when we do.
+        # Reinterpret FP32 weights as 32-bit payloads without arithmetic.
+        # With weights disabled, the caller supplies an unused Int32 tensor.
         if cutlass.const_expr(self.with_weights):
             sk_tensor = cute.make_tensor(
-                output_sk_ptr, cute.make_layout((S * K,))
+                cute.recast_ptr(output_sk.iterator, dtype=Int32), cute.make_layout((S * K,))
             )
         else:
             sk_tensor = cute.make_tensor(
-                output_sk_ptr, cute.make_layout((1,))
+                cute.recast_ptr(output_sk.iterator, dtype=Int32), cute.make_layout((1,))
             )
-
-        bar_tensor = cute.make_tensor(bar_ptr, cute.make_layout((1,)))
 
         smem_bytes = self._smem_bytes(H, stages_l)
 
         self.kernel(
-            gmem_in,
+            as_comm(comm),
+            as_window(hidden_window),
             gmem_out,
-            dst_tensor,
-            meta_tensor,
+            dst,
+            as_window(meta_window),
             sk_tensor,
-            bar_tensor,
-            rank,
+            bar,
+            work_counter,
             weights_off,
-            barrier_off,
         ).launch(
             grid=(self.num_sms, 1, 1),
             block=(self.num_threads, 1, 1),
             smem=smem_bytes,
             stream=stream,
             cooperative=True,
-            use_pdl=self.pdl_launch,
+            use_pdl=self.use_pdl,
         )
 
     # ----------------------------------------------------------------- kernel
 
+    @cute.jit
+    def _recv_chunk(
+        self, chunk_full, chunk_empty, chunk_base, chunk_off: cutlass.Constexpr, c_step, lane_tid,
+    ):
+        slot = chunk_off + c_step % self.CHUNK_STAGES
+        c_phase = (c_step // self.CHUNK_STAGES) & Int32(1)
+        base = Int32(0)
+        if lane_tid == Int32(0):
+            cute.arch.mbarrier_wait(chunk_full + slot, c_phase)
+            base = chunk_base[slot]
+            cute.arch.mbarrier_arrive(chunk_empty + slot)
+        return cute.arch.shuffle_sync(base, 0)
+
     @cute.kernel
     def kernel(
         self,
-        gmem_in: cute.Tensor,
+        comm,
+        hidden_window,
         gmem_out: cute.Tensor,
         dst_tensor: cute.Tensor,
-        meta_tensor: cute.Tensor,
+        meta_window,
         sk_tensor: cute.Tensor,
         bar_tensor: cute.Tensor,
-        rank: Int32,
+        work_counter: cute.Tensor,
         weights_off: Int32,
-        barrier_off: Int32,
     ):
         H = cutlass.const_expr(self.H)
         S = cutlass.const_expr(self.S)
         K = cutlass.const_expr(self.K)
         NvS = cutlass.const_expr(self.NvS)
-        NvS_padded = cutlass.const_expr(self.NvS_padded)
-        meta_stride = cutlass.const_expr(self.meta_stride)
         stages_l = cutlass.const_expr(self.stages_l)
-        STAGES_O = cutlass.const_expr(self.STAGES_O)
+        STAGES_O = cutlass.const_expr(self.stages_o)
+        CHUNK_STAGES = cutlass.const_expr(self.CHUNK_STAGES)
+        chunk = cutlass.const_expr(self.chunk)
+        lanes = cutlass.const_expr(self.lanes)
+        ACC_WARPS = cutlass.const_expr(self.acc_warps)
+        ACC_THREADS = cutlass.const_expr(self.acc_threads)
+        LANE_WARPS = cutlass.const_expr(self.lane_warps)
         num_ranks = cutlass.const_expr(self.R)
         num_threads = cutlass.const_expr(self.num_threads)
-
-        if cutlass.const_expr(self.pdl_launch):
-            pdl_wait_predecessor()
-
-        # ----- entry barrier: every peer rank's combine has reached us。
-        tidx0 = cute.arch.thread_idx()[0]
-        cross_rank_barrier(
-            meta_tensor, meta_stride, barrier_off, rank, num_ranks,
-            bar_tensor.iterator, Int32(self.num_sms), num_threads, tidx0,
-        )
 
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+        lane_tid = cute.arch.lane_idx()
 
-        # ----- shared memory layout
+        # ----- shared memory layout (overlaps with combine_prologue under PDL)
         smem = utils.SmemAllocator()
 
-        # Mbarrier blocks first (16-byte alignment is plenty).
-        load_mbar = smem.allocate_array(Int64, num_elems=2 * stages_l)
-        out_mbar = smem.allocate_array(Int64, num_elems=2 * STAGES_O)
+        # Mbarrier blocks and peer window base tables first (before 128 B tensors).
+        load_mbar = smem.allocate_array(Int64, num_elems=lanes * 2 * stages_l)
+        out_mbar = smem.allocate_array(Int64, num_elems=lanes * 2 * STAGES_O)
+        chunk_mbar = smem.allocate_array(Int64, num_elems=lanes * 2 * CHUNK_STAGES)
+        chunk_base = smem.allocate_tensor(
+            Int32, cute.make_layout((lanes * CHUNK_STAGES,)), byte_alignment=16,
+        )
+        hidden_peer_bases = smem.allocate_tensor(
+            Int64, cute.make_layout((num_ranks,)), byte_alignment=16,
+        )
+        if cutlass.const_expr(self.with_weights):
+            meta_peer_bases = smem.allocate_tensor(
+                Int64, cute.make_layout((num_ranks,)), byte_alignment=16,
+            )
 
         stage_smem = smem.allocate_tensor(
             BFloat16,
-            cute.make_ordered_layout((H, stages_l), order=(0, 1)),
+            cute.make_ordered_layout((H, stages_l, lanes), order=(0, 1, 2)),
             byte_alignment=128,
         )
         out_smem = smem.allocate_tensor(
             BFloat16,
-            cute.make_ordered_layout((H, STAGES_O), order=(0, 1)),
+            cute.make_ordered_layout((H, STAGES_O, lanes), order=(0, 1, 2)),
             byte_alignment=128,
         )
 
-        # ----- pipelines
-        # load pipe (TMA G2S):
-        #   Producer = warp 0 (32 threads). Producer_acquire's full-mbar arrive
-        #   uses elect_one internally → producer_group size = 1.
-        #   Consumer = warps 1..4 (128 threads). PipelineTmaAsync.consumer_release
-        #   guards arrive with `is_signalling_thread` (= lane 0 of each warp in
-        #   the non-cluster case), so 4 arrivals → consumer_group size = 4.
-        load_pipe = pipeline.PipelineTmaAsync.create(
-            barrier_storage=load_mbar,
-            num_stages=stages_l,
-            producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
-            consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 4),
-            tx_count=H * 2,  # bf16 row in bytes
-        )
-
-        # out pipe (PipelineAsync, plain mbar handshake):
-        #   Producer = warps 1..4 (128 threads). All 128 call producer_commit
-        #   (count-based arrive_mbarrier) → size = 128.
-        #   Consumer = warp 5 (32 threads). All 32 call consumer_release
-        #   (count-based arrive) → size = 32.
-        out_pipe = pipeline.PipelineAsync.create(
-            barrier_storage=out_mbar,
-            num_stages=STAGES_O,
-            producer_group=pipeline.CooperativeGroup(
-                pipeline.Agent.Thread, self.ACC_THREADS
-            ),
-            consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 32),
-        )
-
-        # User NamedBarrier id=0 maps to HW id 8 (id 0..7 are reserved by the
-        # CUTLASS pipelines / __syncthreads). 4 ACC warps = 128 threads.
-        acc_bar = pipeline.NamedBarrier(barrier_id=8, num_threads=self.ACC_THREADS)
-
-        # ----- per-block token range
-        tpb = (S + self.num_sms - 1) // self.num_sms
-        s_beg = bidx * tpb
-        s_end = cutlass.min(s_beg + tpb, S)
-        n_tok = s_end - s_beg
-
-        # ============================================
-        # Warp 0 — G2S producer
-        # ============================================
-        if warp_idx == 0:
-            load_state = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Producer, stages_l
+        # ----- per-lane pipelines
+        load_pipes = [
+            pipeline.PipelineTmaAsync.create(
+                barrier_storage=load_mbar + ln * 2 * stages_l,
+                num_stages=stages_l,
+                producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
+                consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, self.acc_warps),
+                tx_count=H * 2,  # bf16 row in bytes
+                defer_sync=True,
             )
-            H_BYTES = cutlass.const_expr(H * 2)  # bf16 row size
-            for s_local in cutlass.range(n_tok, unroll=1):
-                s = s_beg + s_local
-                sK = s * K
-                for k in cutlass.range(K, unroll=1):
-                    dst_val = dst_tensor[sK + k]
-                    # Negative dst marks a duplicate entry: its contribution
-                    # was pre-reduced into the primary slot on the destination
-                    # rank, so no payload row is loaded for it (the raw slot
-                    # is only ever decoded by the warp-6 weight gather).
-                    load_token = dst_val >= Int32(0)
-
-                    if load_token:
-                        drank = dst_val // NvS
-                        loff = dst_val % NvS
-                        srow = drank * NvS_padded + loff
-
-                        load_pipe.producer_acquire(load_state)
-
-                        # Issue cp.async.bulk via inline asm — see _cp_async_bulk_g2s.
-                        # cp.async.bulk is a single-thread instruction; only lane 0
-                        # of warp 0 must execute it (otherwise 32 lanes each start a
-                        # copy and the mbar transaction-arrive over-decrements).
-                        if cute.arch.lane_idx() == 0:
-                            g_row_int = (
-                                gmem_in.iterator + cutlass.Int64(srow) * cutlass.Int64(H)
-                            ).toint()
-                            s_row_int = (
-                                stage_smem.iterator + load_state.index * H
-                            ).toint()
-                            mbar_int = load_pipe.producer_get_barrier(load_state).toint()
-                            _cp_async_bulk_g2s(
-                                s_row_int.ir_value(),
-                                g_row_int.ir_value(),
-                                Int32(H_BYTES).ir_value(),
-                                mbar_int.ir_value(),
-                            )
-
-                        load_state.advance()
-
-        # ============================================
-        # Warps 1..4 — fp32 ACC consumers (accumulate in registers)
-        # ============================================
-        elif warp_idx >= 1 and warp_idx <= 4:
-            acc_tid = tidx - 32  # 0..127
-
-            # Each ACC thread owns H / ACC_THREADS fp32 registers; the j-th
-            # register covers element idx = j * ACC_THREADS + acc_tid. The
-            # host-side assert (H % ACC_THREADS == 0) lets us drop the
-            # `idx < H` predicate, which otherwise blocks the codegen from
-            # software-pipelining LDS→SHF→FADD across j iterations.
-            H_PER_THR = cutlass.const_expr(H // self.ACC_THREADS)
-            acc_reg = cute.make_rmem_tensor(
-                cute.make_layout((H_PER_THR,)), Float32
+            for ln in range(self.lanes)
+        ]
+        out_pipes = [
+            pipeline.PipelineAsync.create(
+                barrier_storage=out_mbar + ln * 2 * STAGES_O,
+                num_stages=STAGES_O,
+                producer_group=pipeline.CooperativeGroup(
+                    pipeline.Agent.Thread, self.acc_threads
+                ),
+                consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 32),
+                defer_sync=True,
             )
+            for ln in range(self.lanes)
+        ]
 
-            load_state = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Consumer, stages_l
-            )
-            out_state = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Producer, STAGES_O
-            )
+        # Per-lane chunk ring mbarriers: 1 producer arrival (G2S lane 0),
+        # acc_warps + 1 consumer arrivals (ACC warps + S2G warp, lane 0 each).
+        chunk_full = chunk_mbar
+        chunk_empty = chunk_mbar + lanes * CHUNK_STAGES
+        if tidx < Int32(lanes * CHUNK_STAGES):
+            cute.arch.mbarrier_init(chunk_full + tidx, 1)
+            cute.arch.mbarrier_init(chunk_empty + tidx, self.acc_warps + 1)
+        cute.arch.mbarrier_init_fence()
 
-            # Two-level loop over (s_local, k): the K-cycle prologue
-            # (acquire+zero) and epilogue (convert+commit) hoist outside,
-            # letting the codegen drop the `if k == 0` / `if k == K-1`
-            # branches and the `s_local = li // K` lowering.
-            for s_local in cutlass.range(n_tok, unroll=1):
-                s = s_beg + s_local
-                sK = s * K
-                stg_o = s_local % STAGES_O
-
-                # Prologue: acquire next output slot + zero accumulator regs.
-                # Thread-local — no cross-warp barrier needed.
-                out_pipe.producer_acquire(out_state)
-                for j in cutlass.range_constexpr(H_PER_THR):
-                    acc_reg[j] = Float32(0.0)
-
-                for k in cutlass.range(K, unroll=1):
-                    dst_val = dst_tensor[sK + k]
-                    # Same skip predicate as the producer (both read the same
-                    # dst value), so wait/release stay stage-aligned with the
-                    # issued loads: per token both sides step exactly once per
-                    # non-negative entry. The predicate is uniform across all
-                    # 128 ACC threads, keeping the acc_bar counts consistent.
-                    accumulate_token = dst_val >= Int32(0)
-
-                    if accumulate_token:
-                        # Wait for this stage's TMA load to complete.
-                        load_pipe.consumer_wait(load_state)
-
-                        # fp32 accumulate: acc_reg[j] += bf16-as-f32(stage[idx])
-                        for j in cutlass.range_constexpr(H_PER_THR):
-                            idx = j * self.ACC_THREADS + acc_tid
-                            v = Float32(stage_smem[idx, load_state.index])
-                            acc_reg[j] = acc_reg[j] + v
-
-                        # Weight gather lives in standalone warp6 (see below):
-                        # keeping it on a single ACC thread serialized one global
-                        # LDG per K-iter onto the critical path and capped c_bwd
-                        # at a small fraction of the weights-free path.
-
-                        # ACC warps must finish reading stage_smem before
-                        # consumer_release lets the producer overwrite it.
-                        # consumer_release signals from each warp's lane 0 only
-                        # (PipelineTmaAsync signalling thread; consumer_group=4),
-                        # so a warp-level sync is enough to make that arrive cover
-                        # all 32 lanes' reads — cross-warp completion is already
-                        # gated by the 4-count empty mbarrier.
-                        cute.arch.fence_view_async_shared()
-                        cute.arch.sync_warp()
-                        load_pipe.consumer_release(load_state)
-                        load_state.advance()
-
-                # Epilogue: convert fp32 acc → bf16 out and notify warp 5.
-                for j in cutlass.range_constexpr(H_PER_THR):
-                    idx = j * self.ACC_THREADS + acc_tid
-                    out_smem[idx, stg_o] = BFloat16(acc_reg[j])
-                # All 128 ACC threads must finish writing out_smem before
-                # warp 5's TMA store proxy can read it.
-                acc_bar.arrive_and_wait()
-                cute.arch.fence_view_async_shared()
-                out_pipe.producer_commit(out_state)
-                out_state.advance()
-
-        # ============================================
-        # Warp 5 — S2G consumer
-        # ============================================
-        elif warp_idx == 5:
-            use_state = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Consumer, STAGES_O
-            )
-            rel_state = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Consumer, STAGES_O
-            )
-            H_BYTES = cutlass.const_expr(H * 2)
-            for s_local in cutlass.range(n_tok, unroll=1):
-                s = s_beg + s_local
-
-                out_pipe.consumer_wait(use_state)
-
-                # cp.async.bulk is single-thread — only lane 0 of warp 5 issues it.
-                if cute.arch.lane_idx() == 0:
-                    g_row_int = (
-                        gmem_out.iterator + cutlass.Int64(s) * cutlass.Int64(H)
-                    ).toint()
-                    s_row_int = (
-                        out_smem.iterator + use_state.index * H
-                    ).toint()
-                    _cp_async_bulk_s2g(
-                        s_row_int.ir_value(),
-                        g_row_int.ir_value(),
-                        Int32(H_BYTES).ir_value(),
-                    )
-                    cute.arch.cp_async_bulk_commit_group()
-
-                use_state.advance()
-
-                if s_local >= Int32(STAGES_O - 1):
-                    cute.arch.cp_async_bulk_wait_group(STAGES_O - 1)
-                    out_pipe.consumer_release(rel_state)
-                    rel_state.advance()
-
-            cute.arch.cp_async_bulk_wait_group(0)
-            # Drain remaining (up to STAGES_O-1) outstanding releases.
-            for _ in cutlass.range(STAGES_O - 1, unroll=1):
-                if rel_state.count < use_state.count:
-                    out_pipe.consumer_release(rel_state)
-                    rel_state.advance()
-
-        # ============================================
-        # Warp 6 — weight-gather epilogue
-        # ============================================
-        elif warp_idx == 6:
-            # Independent route for weight gather (bwd only).
-            # The gather has no data dependency on the load/out pipelines, so it runs
-            # concurrently in its own warp instead of serializing in warp 5's prologue,
-            # which was throttled by the 2-stage out_pipe.
+        # Cache per-rank LSA window base addresses once per CTA so G2S and weight
+        # warps avoid repeated global loads of the window descriptors.
+        for r in cutlass.range(tidx, num_ranks, num_threads, unroll=1):
+            hidden_peer_bases[r] = cute.make_ptr(
+                BFloat16,
+                hidden_window.lsa_pointer(Int64(0), r),
+                cute.AddressSpace.gmem,
+            ).toint()
             if cutlass.const_expr(self.with_weights):
-                lane = cute.arch.lane_idx()
-                sk_base = s_beg * K
-                sk_total = n_tok * K
+                meta_peer_bases[r] = cute.make_ptr(
+                    Int32,
+                    meta_window.lsa_pointer(Int64(weights_off) * Int64(4), r),
+                    cute.AddressSpace.gmem,
+                ).toint()
+
+        # Wait for CombinePrologueKernel to complete and flush local writes
+        # before bridging to the peer alias and synchronizing the NVLink domain.
+        if cutlass.const_expr(self.use_pdl):
+            griddepcontrol_wait()
+
+        # ----- entry barrier: publish combine_prologue generic writes to peers
+        # before any rank's TMA G2S reads peer NVL rows. Warp 0 of CTA 0
+        # bridges those writes to the peer alias before lsa_default(warp)
+        # synchronizes the domain; grid_sync below also publishes the CTA's
+        # mbarrier_init_fence and peer base tables before any pipeline use.
+        if bidx == 0 and warp_idx == 0:
+            cute.arch.fence_proxy("alias")
+            join = nccl_cute.lsa_default(
+                nccl_cute.warp(), comm, index=0,
+                multimem=self.multicast, mm_handle=comm.lsa_multimem,
+            )
+            join.sync(nccl_cute.warp(), nccl_cute.MemoryOrder.ACQ_REL)
+            join.destroy()
+        if bidx == 0 and tidx == 0:
+            work_counter[0] = Int32(0)
+        grid_sync(bar_tensor.iterator, Int32(self.num_sms), tidx)
+        # Bridge every TMA G2S producer warp (warp 0, LANE_WARPS, ...) before
+        # it reads peer NVL rows published by the entry rendezvous.
+        if warp_idx < lanes * LANE_WARPS and warp_idx % LANE_WARPS == 0 and lane_tid == 0:
+            cute.arch.fence_proxy("async.global")
+
+        # ----- dynamic token-chunk stealing across all virtual lanes
+        work_ptr = work_counter.iterator.toint().ir_value()
+        H_BYTES = cutlass.const_expr(H * 2)  # bf16 row size
+
+        for ln in cutlass.range_constexpr(lanes):
+            w_base = cutlass.const_expr(ln * LANE_WARPS)
+            smem_l_off = cutlass.const_expr(ln * stages_l * H)
+            smem_o_off = cutlass.const_expr(ln * STAGES_O * H)
+            chunk_off = cutlass.const_expr(ln * CHUNK_STAGES)
+
+            # ============================================
+            # Lane G2S producer (warp w_base)
+            # ============================================
+            if warp_idx == Int32(w_base):
+                load_state = pipeline.make_pipeline_state(
+                    pipeline.PipelineUserType.Producer, stages_l
+                )
+                c_step = Int32(0)
+                claiming = cutlass.Boolean(True)
+                while claiming:
+                    c_idx = c_step % CHUNK_STAGES
+                    c_phase = (c_step // CHUNK_STAGES) & Int32(1)
+                    slot = chunk_off + c_idx
+                    base = Int32(0)
+                    if lane_tid == Int32(0):
+                        cute.arch.mbarrier_wait(chunk_empty + slot, c_phase ^ Int32(1))
+                        base = atom_add_relaxed_gpu_s32(work_ptr, Int32(chunk))
+                        chunk_base[slot] = base
+                        cute.arch.mbarrier_arrive(chunk_full + slot)
+                    base = cute.arch.shuffle_sync(base, 0)
+                    c_step += Int32(1)
+                    if base >= S:
+                        claiming = cutlass.Boolean(False)
+                    else:
+                        end = cutlass.min(base + Int32(chunk), S)
+                        for s in cutlass.range(base, end, unroll=1):
+                            sK = s * K
+                            for k in cutlass.range(K, unroll=1):
+                                dst_val = dst_tensor[sK + k]
+                                if dst_val >= Int32(0):
+                                    raw_u = Uint32(dst_val)
+                                    drank = Int32(raw_u // Uint32(NvS))
+                                    loff = Int32(raw_u - Uint32(drank) * Uint32(NvS))
+
+                                    load_pipes[ln].producer_acquire(load_state)
+
+                                    if lane_tid == Int32(0):
+                                        g_row_int = hidden_peer_bases[drank] + Int64(loff) * Int64(H_BYTES)
+                                        s_row_int = (
+                                            stage_smem.iterator + (smem_l_off + load_state.index * H)
+                                        ).toint()
+                                        mbar_int = load_pipes[ln].producer_get_barrier(load_state).toint()
+                                        _cp_async_bulk_g2s(
+                                            s_row_int.ir_value(),
+                                            g_row_int.ir_value(),
+                                            Int32(H_BYTES).ir_value(),
+                                            mbar_int.ir_value(),
+                                        )
+
+                                    load_state.advance()
+
+            # ============================================
+            # Lane fp32 ACC consumers (warps w_base+1..w_base+ACC_WARPS, 8x/4x bf16 vectorized)
+            # ============================================
+            elif warp_idx > Int32(w_base) and warp_idx <= Int32(w_base + ACC_WARPS):
+                acc_tid = (warp_idx - Int32(w_base + 1)) * Int32(32) + lane_tid
+                VEC = cutlass.const_expr(8 if H % (8 * self.acc_threads) == 0 else 4)
+                round_elems = cutlass.const_expr(VEC * self.acc_threads)
+                full_rounds = cutlass.const_expr(H // round_elems)
+                rounds = cutlass.const_expr(cute.ceil_div(H, round_elems))
+                thread_offset = acc_tid * VEC
+                owns_tail = thread_offset < H % round_elems
+                acc_reg = cute.make_rmem_tensor(
+                    cute.make_layout((VEC, rounds)), Float32
+                )
+                tmp_bf16 = cute.make_rmem_tensor(
+                    cute.make_layout((VEC,)), BFloat16
+                )
+
+                load_state = pipeline.make_pipeline_state(
+                    pipeline.PipelineUserType.Consumer, stages_l
+                )
+                out_state = pipeline.make_pipeline_state(
+                    pipeline.PipelineUserType.Producer, STAGES_O
+                )
+
+                c_step = Int32(0)
+                running = cutlass.Boolean(True)
+                while running:
+                    base = self._recv_chunk(chunk_full, chunk_empty, chunk_base, chunk_off, c_step, lane_tid)
+                    c_step += Int32(1)
+                    if base >= S:
+                        running = cutlass.Boolean(False)
+                    else:
+                        end = cutlass.min(base + Int32(chunk), S)
+                        for s in cutlass.range(base, end, unroll=1):
+                            sK = s * K
+
+                            acc_reg.fill(Float32(0.0))
+
+                            for k in cutlass.range(K, unroll=1):
+                                dst_val = dst_tensor[sK + k]
+                                if dst_val >= Int32(0):
+                                    load_pipes[ln].consumer_wait(load_state)
+                                    s_base = stage_smem.iterator + cute.assume(
+                                        smem_l_off + load_state.index * H + thread_offset,
+                                        divby=VEC,
+                                    )
+                                    s_vecs = cute.make_tensor(
+                                        s_base, cute.make_layout((VEC, rounds), stride=(1, round_elems))
+                                    )
+                                    for r in cutlass.range_constexpr(rounds):
+                                        if cutlass.const_expr(r < full_rounds) or owns_tail:
+                                            cute.autovec_copy(s_vecs[None, r], tmp_bf16)
+                                            for i in cutlass.range_constexpr(VEC):
+                                                acc_reg[i, r] = acc_reg[i, r] + Float32(tmp_bf16[i])
+
+                                    cute.arch.fence_view_async_shared()
+                                    cute.arch.sync_warp()
+                                    load_pipes[ln].consumer_release(load_state)
+                                    load_state.advance()
+
+                            out_pipes[ln].producer_acquire(out_state)
+                            o_base = out_smem.iterator + cute.assume(
+                                smem_o_off + out_state.index * H + thread_offset,
+                                divby=VEC,
+                            )
+                            o_vecs = cute.make_tensor(
+                                o_base, cute.make_layout((VEC, rounds), stride=(1, round_elems))
+                            )
+                            for r in cutlass.range_constexpr(rounds):
+                                if cutlass.const_expr(r < full_rounds) or owns_tail:
+                                    for i in cutlass.range_constexpr(VEC):
+                                        tmp_bf16[i] = BFloat16(acc_reg[i, r])
+                                    cute.autovec_copy(tmp_bf16, o_vecs[None, r])
+                            # All ACC threads must finish writing out_smem before
+                            # S2G's TMA store proxy can read it. Non-aligned barrier
+                            # since other warps in the CTA do not participate.
+                            named_barrier_sync(8 + ln, ACC_THREADS)
+                            cute.arch.fence_view_async_shared()
+                            out_pipes[ln].producer_commit(out_state)
+                            out_state.advance()
+
+            # ============================================
+            # Lane S2G consumer (warp w_base + ACC_WARPS + 1)
+            # ============================================
+            elif warp_idx == Int32(w_base + ACC_WARPS + 1):
+                use_state = pipeline.make_pipeline_state(
+                    pipeline.PipelineUserType.Consumer, STAGES_O
+                )
+                rel_state = pipeline.make_pipeline_state(
+                    pipeline.PipelineUserType.Consumer, STAGES_O
+                )
+                c_step = Int32(0)
+                s_local = Int32(0)
+                running = cutlass.Boolean(True)
+                while running:
+                    base = self._recv_chunk(chunk_full, chunk_empty, chunk_base, chunk_off, c_step, lane_tid)
+                    c_step += Int32(1)
+                    if base >= S:
+                        running = cutlass.Boolean(False)
+                    else:
+                        end = cutlass.min(base + Int32(chunk), S)
+                        for s in cutlass.range(base, end, unroll=1):
+                            out_pipes[ln].consumer_wait(use_state)
+
+                            if lane_tid == Int32(0):
+                                g_row_int = (
+                                    gmem_out.iterator + cutlass.Int64(s) * cutlass.Int64(H)
+                                ).toint()
+                                s_row_int = (
+                                    out_smem.iterator + (smem_o_off + use_state.index * H)
+                                ).toint()
+                                _cp_async_bulk_s2g(
+                                    s_row_int.ir_value(),
+                                    g_row_int.ir_value(),
+                                    Int32(H_BYTES).ir_value(),
+                                )
+                                cute.arch.cp_async_bulk_commit_group()
+
+                            use_state.advance()
+
+                            if s_local >= Int32(STAGES_O - 1):
+                                cute.arch.cp_async_bulk_wait_group(STAGES_O - 1, read=True)
+                                out_pipes[ln].consumer_release(rel_state)
+                                rel_state.advance()
+
+                            s_local += Int32(1)
+
+                cute.arch.cp_async_bulk_wait_group(0)
+                if cutlass.const_expr(STAGES_O > 1):
+                    for _ in cutlass.range(STAGES_O - 1, unroll=1):
+                        if rel_state.count < use_state.count:
+                            out_pipes[ln].consumer_release(rel_state)
+                            rel_state.advance()
+
+        # ============================================
+        # Weight-gather epilogue warps
+        # ============================================
+        if warp_idx >= Int32(self.weight_warp):
+            if cutlass.const_expr(self.with_weights):
+                w_warp = warp_idx - Int32(self.weight_warp)
+                cta_tpb = cutlass.const_expr((S + self.num_sms - 1) // self.num_sms)
+                cta_s_beg = bidx * cta_tpb
+                cta_s_end = cutlass.min(cta_s_beg + cta_tpb, S)
+                cta_n_tok = cutlass.max(cta_s_end - cta_s_beg, Int32(0))
+                sk_base = cta_s_beg * K
+                sk_total = cta_n_tok * K
                 n_chunks = (sk_total + 31) // 32
-                for sk_chunk in cutlass.range(n_chunks, unroll=1):
-                    sk_local = sk_chunk * 32 + lane
+                for sk_chunk in cutlass.range(w_warp, n_chunks, self.weight_warps, unroll=1):
+                    sk_local = sk_chunk * 32 + lane_tid
                     if sk_local < sk_total:
                         sk_global = sk_base + sk_local
                         dst_val = dst_tensor[sk_global]
-                        # Duplicate entries (-raw_dst - 1) still own their
-                        # per-topk weight slot: decode and gather as usual,
-                        # mirroring the dispatch-side weight scatter.
                         raw_dst = dst_val
                         if raw_dst < 0:
-                            raw_dst = - raw_dst - Int32(1)
-                        drank = raw_dst // NvS
-                        loff = raw_dst % NvS
-                        wb = meta_tensor[
-                            drank * meta_stride + weights_off + loff
-                        ]
-                        sk_tensor[sk_global] = wb
+                            raw_dst = -raw_dst - Int32(1)
+                        raw_u = Uint32(raw_dst)
+                        drank = Int32(raw_u // Uint32(NvS))
+                        loff = Int32(raw_u - Uint32(drank) * Uint32(NvS))
+                        w_ptr = cute.make_ptr(
+                            Int32,
+                            meta_peer_bases[drank] + Int64(loff) * Int64(4),
+                            cute.AddressSpace.gmem,
+                            assumed_align=4,
+                        )
+                        sk_tensor[sk_global] = cute.make_tensor(
+                            w_ptr, cute.make_layout((1,)),
+                        )[0]
 
 # ============================================================================
-# Host launcher with per-(H, R, with_weights) compile cache
+# Host launcher and compile cache
 # ============================================================================
 
 @functools.lru_cache(maxsize=None)
@@ -526,51 +636,43 @@ def _get_compiled(
     S: int,
     K: int,
     NvS: int,
-    NvS_padded: int,
-    meta_stride: int,
     num_sms: int,
     with_weights: bool,
+    multicast: bool,
     device_index: int,
-    pdl_launch: bool,
 ):
-    smem_budget = _max_smem_per_block_optin(device_index) - 1024  # match C++ headroom
+    smem_budget = _max_smem_per_block_optin(device_index) - 1024
     kernel = CombineKernel(
-        H=H, R=R, S=S, K=K, NvS=NvS, NvS_padded=NvS_padded,
-        meta_stride=meta_stride, num_sms=num_sms,
+        H=H, R=R, S=S, K=K, NvS=NvS,
+        num_sms=num_sms,
         with_weights=with_weights, smem_budget=smem_budget,
-        pdl_launch=pdl_launch,
+        multicast=multicast, use_pdl=is_pdl_supported(device_index),
     )
 
-    # Representative arguments for cute.compile. Pointers carry only their
-    # dtype + assumed alignment — actual addresses are bound at call time.
-    bf16_ptr = make_ptr(BFloat16, 0, cute.AddressSpace.gmem, assumed_align=16)
-    i32_ptr = make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=16)
-    stream_arg = cuda.CUstream(0)
-
-    return cute.compile(
+    compiled = compile_kernel(
         kernel,
-        bf16_ptr,  # output
-        i32_ptr,   # output_sk (int32 view)
-        bf16_ptr,  # hidden
-        i32_ptr,   # meta
-        i32_ptr,   # dst
-        i32_ptr,   # bar (grid barrier counter)
-        Int32(0),  # rank
-        Int32(0),  # weights_off
-        Int32(0),  # barrier_off
-        stream_arg,
+        fake_comm(),
+        fake_tensor(BFloat16, (S, H)),
+        (fake_tensor(Float32, (S, K)) if with_weights
+         else fake_tensor(Int32, (S * K,))),
+        Int64(0),
+        Int64(0),
+        fake_tensor(Int32, (S * K,)),
+        fake_tensor(Int32, (1,)),
+        fake_tensor(Int32, (1,)),
+        Int32(0),
     )
+    check_dynamic_smem(compiled, kernel._smem_bytes(H, kernel.stages_l), "NVLink combine")
+    return compiled
 
 
-def launch_combine(
+def prepare_combine(
     ctx: dict,
     output_sh,
     dst,
     output_sk=None,
-    *,
-    pdl_launch: bool = False,
 ):
-    """Launch the combine kernel.
+    """Validate the configuration and bind the kernel before any in-place prologue.
 
     Args:
         output_sh: [S, H] bf16 output buffer to receive the per-token
@@ -583,72 +685,47 @@ def launch_combine(
             primary slot by the combine prologue): the hidden path skips
             them, the weights gather decodes and reads them as usual.
         output_sk: [S, K] fp32 buffer to receive gathered route weights, or
-            None to skip the weights gather (placeholder tensor is passed to
-            satisfy the non-null pointer constraint; kernel ignores it when
-            with_weights=False).
+            None to skip the weights gather (the kernel ignores the
+            placeholder Tensor argument when with_weights=False).
     """
+    transport = ctx['transport']
+    transport._check_live()
     with_weights = output_sk is not None
     if not with_weights:
         # Placeholder; kernel will not dereference.
         output_sk = dst
 
-    assert output_sh.dtype == torch.bfloat16 and output_sh.is_contiguous(), \
-        "output_sh must be contiguous bf16"
-    assert dst.dtype == torch.int32 and dst.is_contiguous(), \
-        "dst must be contiguous int32"
-    assert ctx['hidden_buf'].dtype == torch.bfloat16 and ctx['hidden_buf'].is_contiguous()
-    assert ctx['meta_buf'].dtype == torch.int32 and ctx['meta_buf'].is_contiguous()
-    if with_weights:
-        assert output_sk.dtype == torch.float32 and output_sk.is_contiguous(), \
-            "output_sk must be contiguous fp32"
-    assert ctx['H'] % CombineKernel.ACC_THREADS == 0, \
-        f"H must be a multiple of ACC_THREADS={CombineKernel.ACC_THREADS} " \
-        "(also covers the 16-B bulk-copy alignment requirement)"
+    assert dst.dtype == torch.int32, "dst must be int32"
+    assert ctx['meta_buf'].dtype == torch.int32
+    assert ctx['H'] % 8 == 0, "H must be multiple of 8 for 16-B bulk-copy alignment"
 
     H = int(ctx['H'])
     R = int(ctx['R'])
     S = int(ctx['S'])
     K = int(ctx['K'])
     NvS = int(ctx['NvS'])
-    NvS_padded = int(ctx['NvS_padded'])
-    meta_stride = int(ctx['meta_chunk_padded'])
     num_sms = int(ctx['num_sms'])
     device_index = output_sh.device.index
+    assert device_index is not None, "combine requires a CUDA device"
+    assert output_sh.device == dst.device == ctx['hidden_buf_local'].device
+    assert dst.shape == (S * K,) and dst.is_contiguous(), "dst must be contiguous with shape [S*K]"
 
     compiled = _get_compiled(
-        H, R, S, K, NvS, NvS_padded, meta_stride,
-        num_sms, with_weights, device_index,
-        bool(pdl_launch),
+        H, R, S, K, NvS,
+        num_sms, with_weights, transport.lsa_multimem_enabled, device_index,
     )
 
-    # int32 view onto fp32 output_sk so the kernel always sees an int32 ptr
-    # (matches the C++ approach: a 4-byte gather, no fp32 arithmetic).
-    sk_int = output_sk.view(torch.int32) if with_weights else output_sk
-
-    out_ptr = make_ptr(BFloat16, output_sh.data_ptr(), cute.AddressSpace.gmem,
-                       assumed_align=16)
-    sk_ptr = make_ptr(Int32, sk_int.data_ptr(), cute.AddressSpace.gmem,
-                      assumed_align=16)
-    hid_ptr = make_ptr(BFloat16, ctx['hidden_buf'].data_ptr(),
-                       cute.AddressSpace.gmem, assumed_align=16)
-    meta_ptr = make_ptr(Int32, ctx['meta_buf'].data_ptr(),
-                        cute.AddressSpace.gmem, assumed_align=16)
-    dst_ptr = make_ptr(Int32, dst.data_ptr(), cute.AddressSpace.gmem,
-                       assumed_align=16)
-    bar_ptr = make_ptr(Int32, ctx['grid_sync_bar'].data_ptr(),
-                       cute.AddressSpace.gmem, assumed_align=16)
-
-    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
-
-    compiled(
-        out_ptr,
-        sk_ptr,
-        hid_ptr,
-        meta_ptr,
-        dst_ptr,
-        bar_ptr,
-        Int32(int(ctx['rank'])),
-        Int32(int(ctx['WEIGHTS_OFF'])),
-        Int32(int(ctx['BARRIER_OFF'])),
-        stream,
+    return compiled, (
+        ctx['comm_arg'],
+        output_sh, output_sk,
+        ctx['comm_windows']['hidden'].window_handle,
+        ctx['comm_windows']['meta'].window_handle,
+        dst, ctx['grid_sync_bar'], ctx['combine_counter'],
+        int(ctx['WEIGHTS_OFF']),
     )
+
+
+def launch_combine(ctx: dict, output_sh, dst, output_sk=None):
+    """Launch the communication kernel on inputs already staged by the caller."""
+    compiled, args = prepare_combine(ctx, output_sh, dst, output_sk)
+    compiled(*args)

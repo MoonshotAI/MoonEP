@@ -5,3 +5,5 @@ __pycache__/
 *.ncu-rep
 *.nsys-rep
 build/**
+dist/
+/results/

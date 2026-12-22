@@ -14,12 +14,9 @@ def generate_topk_routing(S, K, E, R, bias_ratio, dev, seed, rank=0):
       2   -> heavy skew
       5   -> near-degenerate routing
 
-    `seed` seeds rank-shared state (the expert-logit distribution and the
-    round-robin expert permutation); `rank` seeds the per-token draws. This
-    is bit-for-bit identical to the biased-routing generator used in
-    training when run on the same cuda device: shared generator <- base
-    seed, inner generator <- ep rank, so hot experts line up across ranks
-    while per-token draws stay independent.
+    For biased routing, `seed` fixes the expert distribution across ranks.
+    Each rank uses its own generator for token draws or for the local
+    permutation in the balanced case.
     """
     g_shared = torch.Generator(device=dev).manual_seed(seed)
     g_local = torch.Generator(device=dev).manual_seed(rank)

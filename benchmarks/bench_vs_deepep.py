@@ -13,10 +13,10 @@ Everything shared across both libraries:
   - identical input hidden/weights tensors (fixed generator seeds)
   - identical timing harness (eager CUDA-event timing over back-to-back
     iterations, cross-rank mean), warmup=20, iters=50
-  - identical SM budget (32) and expert_alignment/token_padding (128)
+  - identical SM budget (default 16) and expert_alignment/token_padding (128)
 
-Reported ops (MoonEP runs the public Buffer API end-to-end; local weights are
-[epn, H, H'] and the communication pools are [R, epn, H, H']):
+MoonEP uses the public Buffer API and registers an ExpertPool per projection
+with epn local replica slots. The benchmark reports these operations:
   - plan: MoonEP launch_planning (exact, separate)  |  v2 layout is fused
           into dispatch_impl and cannot be timed in isolation; estimated as
           full-dispatch minus cached-dispatch (comes out ~= 0)
@@ -38,7 +38,7 @@ scatters them, combine gathers them back).
 Bandwidth = S*K*H*2 / t (logical payload bytes, same formula for both).
 
 Single node only (ep == world size). Launch:
-  torchrun --nproc_per_node=8 benchmarks/bench_vs_deepep.py [--out r.csv] [--plot r.png]
+  torchrun --standalone --nproc-per-node=8 -m benchmarks.bench_vs_deepep [--out r.csv] [--plot r.png]
 """
 
 import argparse
@@ -53,7 +53,7 @@ from tests.generate_topk_routing import generate_topk_routing
 
 
 # ---------------------------------------------------------------------------
-# Shared timing harness — the ONLY timing method used for all three libraries
+# Both libraries use the same timing harness.
 # ---------------------------------------------------------------------------
 
 def time_op(fn, group, warmup=20, iters=50):
@@ -114,49 +114,43 @@ def solve_sigma_for_maxvio(target, S, K, E, R, dev):
 
 
 # ---------------------------------------------------------------------------
-# MoonEP — public Buffer API for dispatch/combine; kernel-level launches for
-# the separate planning/prefetch measurements (prefetch uses the same
-# launch_prefetch the public prefetch_weight wraps, over a sharded NVL pool)
+# MoonEP uses the public Buffer API except for the independent planning timer.
 # ---------------------------------------------------------------------------
 
 class MoonEPRunner:
     NAME = 'moonep'
 
     def __init__(self, group, R, S, K, E, H, num_sms, hp=2048):
-        from moonep import Buffer
-        from moonep.buffer import create_nvl_dist_tensor, pad_dim0_for_alignment
+        from moonep import Buffer, ExpertPool, ExpertSpec
         from moonep.planning import allocate_planning_outputs, launch_planning
         self._launch_planning = launch_planning
         self.num_sms = num_sms
         self.rank = dist.get_rank(group)
         self.R = R
         self.buffer = Buffer(S, H, K, E, R, num_sms=num_sms, group=group,
+                             weight=ExpertSpec.from_gate_shape(torch.bfloat16, (hp, H)), grad=None,
                              explicitly_destroy=True)
         self.ctx = self.buffer._require_ctx()
         self.plan_scratch, self.cu_seqlens = allocate_planning_outputs(self.ctx)
 
         self.epn = E // R
         self.hp = hp
-        assert pad_dim0_for_alignment(
-            [self.epn, H, hp], torch.bfloat16
-        ) == self.epn, "prefetch pool chunk must be VMM aligned"
 
         # grad_reduce is not on the
         # MoE critical path (overlappable with subsequent compute) and is not
         # included in this benchmark.
         self.local_weights = []
         self.prefetch_buffers = []
-        for _ in range(3):
+        for shape in ((hp, H), (hp, H), (H, hp)):
             self.local_weights.append(
                 torch.randn(
-                    self.epn, H, hp, dtype=torch.bfloat16, device='cuda'
+                    self.epn, *shape, dtype=torch.bfloat16, device='cuda'
                 )
             )
-            pool = create_nvl_dist_tensor(
-                [self.epn, H, hp], torch.bfloat16,
-                self.rank, R, group=group,
+            self.prefetch_buffers.append(
+                ExpertPool((self.epn, *shape), torch.bfloat16, group=group)
             )
-            self.prefetch_buffers.append(pool.view(R, self.epn, H, hp))
+        self.buffer.prepare_expert_pools(self.prefetch_buffers)
         torch.cuda.synchronize()
         dist.barrier(group=group)
 
@@ -326,7 +320,7 @@ def main():
     ap.add_argument('--hp', type=int, default=2048,
                     help='Expert weight inner dim H\' (MoE intermediate size) '
                          'for the MoonEP prefetch op (default: %(default)s)')
-    ap.add_argument('--num-sms', type=int, default=32)
+    ap.add_argument('--num-sms', type=int, default=16)
     ap.add_argument('--warmup', type=int, default=20)
     ap.add_argument('--iters', type=int, default=50)
     args = ap.parse_args()
@@ -413,7 +407,7 @@ def main():
                 # out ~= 0 — i.e. v2's layout cost is negligible. No prefetch op.
                 plan_us = max(d_f - d_b, 0.0)
                 pf, pf_gbps = 0.0, 0.0
-            rows.append(dict(lib=lib, ep=R, E=E, H=H, K=K, sigma=sigma,
+            rows.append(dict(lib=lib, ep=R, E=E, H=H, K=K, num_sms=args.num_sms, sigma=sigma,
                              target_maxvio=target, maxvio=maxvio,
                              plan_us=plan_us, pf_us=pf, pf_gbps=pf_gbps,
                              max_send=getattr(runner, 'max_send', 0),
@@ -449,11 +443,11 @@ def main():
             w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
             w.writeheader()
             w.writerows(rows)
-        print(f'wrote {args.out}')
+        print('Wrote comparison CSV')
 
     if rank == 0 and args.plot:
         plot_rows(rows, args.plot)
-        print(f'wrote {args.plot}')
+        print('Wrote comparison plot')
 
     dist.barrier()
     dist.destroy_process_group()
@@ -467,7 +461,7 @@ _COLORS = {'comm': '#2563eb', 'planning': '#22c55e', 'prefetch': '#a855f7',
            'v2': '#f59e0b'}
 
 
-def plot_rows(rows, path):
+def plot_rows(rows, path, *, num_sms=None):
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
@@ -573,8 +567,10 @@ def plot_rows(rows, path):
     E = rows[0]['E']
     H = rows[0]['H']
     K = rows[0]['K']
+    num_sms = rows[0].get('num_sms', num_sms)
+    budget = f", {num_sms} SMs" if num_sms is not None else ''
     fig.suptitle(f'MoonEP vs DeepEP v2 — ep=8, E={E}, H={H}, K={K}, '
-                 f'S=8192/rank, 32 SMs', fontsize=11)
+                 f'S=8192/rank{budget}', fontsize=11)
     fig.tight_layout(rect=[0, 0.055, 1, 0.96])
     fig.savefig(path, dpi=150)
 
