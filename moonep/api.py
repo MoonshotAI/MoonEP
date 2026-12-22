@@ -249,18 +249,26 @@ def _create_context(
 
     rank = dist.get_rank(group=group)
     R = num_ep_ranks
-    assert R == dist.get_world_size(group=group), (
-        f"num_ep_ranks ({R}) must equal group world size "
-        f"({dist.get_world_size(group=group)})"
-    )
+    world_size = dist.get_world_size(group=group)
+    if R != world_size:
+        raise ValueError(
+            f"num_ep_ranks ({R}) must equal group world size ({world_size})"
+        )
     N = S * K
     dev = f"cuda:{device}"
     num_sms_dedup = _num_sms_dedup_from_env(max_sms)
 
+    if E % R != 0:
+        raise ValueError(f"E ({E}) must be divisible by R ({R})")
     epn = E // R
-    assert E % R == 0, f"E ({E}) must be divisible by R ({R})"
-    assert isinstance(token_padding, int) and token_padding > 0, \
-        f"token_padding must be a positive int, got {token_padding}"
+    if isinstance(token_padding, bool) or not isinstance(token_padding, int):
+        raise TypeError(
+            f"token_padding must be a positive int, got {type(token_padding).__name__}"
+        )
+    if token_padding <= 0:
+        raise ValueError(
+            f"token_padding must be a positive int, got {token_padding}"
+        )
 
     NvS_capacity = S * K
 
@@ -284,10 +292,11 @@ def _create_context(
     BLOCK_SIZE_P2 = 2048
 
     int32_max = 2**31 - 1
-    assert 0 < N < int32_max, (
-        "planning requires 0 < S*K < int32_max: "
-        f"S={S}, K={K}, S*K={N}, int32_max={int32_max}"
-    )
+    if not (0 < N < int32_max):
+        raise ValueError(
+            "planning requires 0 < S*K < int32_max: "
+            f"S={S}, K={K}, S*K={N}, int32_max={int32_max}"
+        )
     num_vblocks = (N + BLOCK_SIZE_P2 - 1) // BLOCK_SIZE_P2
 
     # ================================================================
@@ -300,9 +309,10 @@ def _create_context(
     TPE_OFF = _align_up(NvS, 4)
     PLAN_OFF = _align_up(TPE_OFF + R * E, 4)
     broadcast_elems = 3 * E * R
-    assert broadcast_elems % 4 == 0, (
-        f"broadcast_elems ({broadcast_elems}) must be divisible by 4"
-    )
+    if broadcast_elems % 4 != 0:
+        raise ValueError(
+            f"broadcast_elems ({broadcast_elems}) must be divisible by 4"
+        )
     planning_out_elems = (
         broadcast_elems
         + R * (2 * epn)
@@ -333,18 +343,20 @@ def _create_context(
     # Some CuTe DSL address expressions multiply a runtime Int32 rank/drank by
     # these constexpr strides, so guard the largest reachable nonnegative index.
     max_meta_index = (R - 1) * meta_chunk_padded + meta_chunk_logical - 1
-    assert max_meta_index <= int32_max, (
-        "meta_buf rank-stride indexing would overflow CuTe Int32 arithmetic: "
-        f"max_index={max_meta_index}, R={R}, S={S}, K={K}, N={N}, "
-        f"NvS={NvS}, meta_chunk_logical={meta_chunk_logical}, "
-        f"meta_chunk_padded={meta_chunk_padded}, int32_max={int32_max}"
-    )
+    if max_meta_index > int32_max:
+        raise ValueError(
+            "meta_buf rank-stride indexing would overflow CuTe Int32 arithmetic: "
+            f"max_index={max_meta_index}, R={R}, S={S}, K={K}, N={N}, "
+            f"NvS={NvS}, meta_chunk_logical={meta_chunk_logical}, "
+            f"meta_chunk_padded={meta_chunk_padded}, int32_max={int32_max}"
+        )
     max_hidden_index = (R - 1) * NvS_padded + NvS - 1
-    assert max_hidden_index <= int32_max, (
-        "hidden_buf/dst rank-stride indexing would overflow CuTe Int32 arithmetic: "
-        f"max_index={max_hidden_index}, R={R}, S={S}, K={K}, N={N}, "
-        f"NvS={NvS}, NvS_padded={NvS_padded}, int32_max={int32_max}"
-    )
+    if max_hidden_index > int32_max:
+        raise ValueError(
+            "hidden_buf/dst rank-stride indexing would overflow CuTe Int32 arithmetic: "
+            f"max_index={max_hidden_index}, R={R}, S={S}, K={K}, N={N}, "
+            f"NvS={NvS}, NvS_padded={NvS_padded}, int32_max={int32_max}"
+        )
 
     # ================================================================
     # Allocate NVLink shared buffers
@@ -472,13 +484,15 @@ class Buffer:
             explicitly_destroy: if True, warn (instead of auto-destroying)
                 when the Buffer is garbage-collected without ``destroy()``.
         """
-        assert isinstance(comm_stream_priority, int), (
-            f"comm_stream_priority must be an int, got "
-            f"{type(comm_stream_priority).__name__}"
-        )
-        assert isinstance(enable_pdl, bool), (
-            f"enable_pdl must be a bool, got {type(enable_pdl).__name__}"
-        )
+        if isinstance(comm_stream_priority, bool) or not isinstance(comm_stream_priority, int):
+            raise TypeError(
+                f"comm_stream_priority must be an int, got "
+                f"{type(comm_stream_priority).__name__}"
+            )
+        if not isinstance(enable_pdl, bool):
+            raise TypeError(
+                f"enable_pdl must be a bool, got {type(enable_pdl).__name__}"
+            )
         self.explicitly_destroy = explicitly_destroy
         self.comm_stream_priority = comm_stream_priority
         self.enable_pdl = enable_pdl
