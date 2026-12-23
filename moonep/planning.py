@@ -11,7 +11,7 @@ barrier on the NVLink meta_buf.
 """
 
 import functools
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 import cuda.bindings.driver as cuda
@@ -47,6 +47,10 @@ class MoonEPCommPlan:
     dup_groups: torch.Tensor
     dup_loffs: torch.Tensor
     dup_counts: torch.Tensor
+    _owner_token: object | None = field(default=None, repr=False, compare=False)
+    _context_signature: tuple[int, int, int, int, int, int, int] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         N = int(self.N)
@@ -83,7 +87,33 @@ class MoonEPCommPlan:
             E=self.E,
             NvS=self.NvS,
             K=self.K,
+            _owner_token=self._owner_token,
+            _context_signature=self._context_signature,
         )
+
+    def __getstate__(self) -> dict:
+        # Strip live Buffer ownership on serialization so deserialized plans
+        # are rejected explicitly rather than treated as portable.
+        return {
+            "dst": self.dst,
+            "experts_to_copy": self.experts_to_copy,
+            "zero_fill_ranges": self.zero_fill_ranges,
+            "remote_stats": self.remote_stats,
+            "N": self.N,
+            "R": self.R,
+            "E": self.E,
+            "NvS": self.NvS,
+            "K": self.K,
+            "dup_groups": self.dup_groups,
+            "dup_loffs": self.dup_loffs,
+            "dup_counts": self.dup_counts,
+        }
+
+    def __setstate__(self, state: dict) -> None:
+        for name, value in state.items():
+            object.__setattr__(self, name, value)
+        object.__setattr__(self, "_owner_token", None)
+        object.__setattr__(self, "_context_signature", None)
 
 
 # ============================================================
@@ -1165,7 +1195,12 @@ def _round4(n):
     return (n + 3) & ~3
 
 
-def allocate_planning_outputs(ctx: dict):
+def allocate_planning_outputs(
+    ctx: dict,
+    *,
+    owner_token: object | None = None,
+    context_signature: tuple[int, int, int, int, int, int, int] | None = None,
+):
     """Allocate a ``(MoonEPCommPlan, cu_seqlens)`` pair on the current stream.
 
     The plan-owned dedup tensors are allocated here so the returned plan is
@@ -1211,6 +1246,8 @@ def allocate_planning_outputs(ctx: dict):
         E=E,
         NvS=NvS,
         K=K,
+        _owner_token=owner_token,
+        _context_signature=context_signature,
     )
     return plan, cu_seqlens
 
