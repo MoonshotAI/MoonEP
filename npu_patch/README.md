@@ -130,7 +130,7 @@ BUILD=1 bash npu_patch/scripts/run_test.sh --soc_type Ascend910_93
 > **A3 不可加 `--use_urma`**：URMA/UDMA 算子依赖 SIMT，A3 没有，
 > `run_test.sh` 检测到非 A5 + `--use_urma` 会直接报错退出。A3 上唯一有效的
 > 引擎是 mte（默认，不加开关）。卡数可用 `NPROC` / `RANK_N` 覆盖（默认取
-> `ASCEND_RT_VISIBLE_DEVICES` 的可见卡数，未设置时按 8）。
+> `ASCEND_RT_VISIBLE_DEVICES` 的可见卡数，未设置时 A3 Server 按 16，其余按 8）。
 
 `run_test.sh` 覆盖三类测试：
 
@@ -276,24 +276,22 @@ buffer.destroy()
 
 ### ubmem（MTE）与 urma（URMA/UDMA）路径：初始化与调用
 
-planning / dispatch / combine / prefetch / reduce_grad 各有两条 kernel 路径，
-通过 `Buffer` 构造时的 `use_udma`（及每算子 `*_use_udma` 覆盖）选择：
+构造 `Buffer` 时用 `use_udma` 选择传输方式，也可以用 `*_use_udma` 单独设置某个算子。
 
 - **ubmem / MTE 路径**（`use_udma=False`，默认）：AscendC kernel 走 MTE2/MTE3
-  搬运，无 UDRMA。无论传不传 `use_udma`，非 A5 芯片都会自动回落 MTE。
+  搬运。无论传不传 `use_udma`，非 A5 芯片都会自动回落 MTE。
 - **urma / UDMA 路径**（`use_udma=True`，仅 Ascend950/A5）：dispatch / combine /
-  prefetch / reduce_grad 走 UDRMA RDMA 直写；planning 默认保持 MTE
-  （`planning_use_udma=False`）。
+  prefetch / reduce_grad 走 UDMA。A5 的 Planning 使用 SIMT，A3 使用 SIMD。
 
 `Buffer` 构造时会设置进程级环境变量（`ASCEND_MOONEP_USE_UDMA` 与每算子
-`ASCEND_MOONEP_{OP}_USE_UDMA`），kernel launcher / 算子据此选择 native 或 UDMA
-变体；无需手动 export，但可用环境变量临时覆盖。
+`ASCEND_MOONEP_{OP}_USE_UDMA`），供底层入口使用。Buffer 的 Dispatch 和 Combine
+直接使用该实例的传输配置。
 
 ```python
-# urma：dispatch/combine/prefetch/reduce_grad 走 URMA，planning 留 MTE
+# urma：dispatch/combine/prefetch/reduce_grad 走 URMA，A5 Planning 仍使用 SIMT
 buffer = Buffer(S, H, K, E, R, B=B, num_sms=32, group=dist.group.WORLD,
                 explicitly_destroy=True, use_udma=True, planning_use_udma=False)
-# ubmem/mte 全路径：全部算子走 AscendC
+# ubmem/mte：使用默认传输方式
 buffer = Buffer(S, H, K, E, R, B=B, num_sms=32, group=dist.group.WORLD,
                 explicitly_destroy=True, use_udma=False)
 ```
@@ -313,6 +311,21 @@ ShmemRuntime.init_with_buffer(group=dist.group.WORLD, enable_udma=False, qp_coun
 `buffer.dispatch(...)` / `buffer.prefetch_weight(...)` / `buffer.combine(...)` /
 `buffer.reduce_grad(...)`。端到端参考：`test_npu/mte/test_e2e.py`（ubmem）与
 `test_npu/urma/test_e2e_urma.py`（urma）。
+
+### MTE Server 去重
+
+默认使用 MTE 和 Rank 去重。设置 `dedup_mode="server"` 后，`ranks_per_server` 默认取自当前构建
+（A3 默认 16，A5 固定 8）。显式传值须与构建一致。A5 的 MTE 和 URMA 共用 SIMT Planning，
+因此 A5 MTE Server 也需要启用 UDMA 支持的构建。
+
+如需在 A3 上调整分组，编译主机端扩展和设备端内核时须为 `ASCEND_MOONEP_RANKS_PER_SERVER`
+指定相同的值（8 或 16）。单机测试的 `NPROC` 须与该值一致。
+
+```bash
+# 单机 MTE Server 测试
+bash npu_patch/scripts/run_test.sh --soc_type Ascend910_93 --dedup-mode server
+bash npu_patch/scripts/run_test.sh --soc_type Ascend950 --dedup-mode server
+```
 
 ### URMA server dedup
 

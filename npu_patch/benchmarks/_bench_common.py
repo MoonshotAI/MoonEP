@@ -250,18 +250,25 @@ def apply_engine(engine: str) -> bool:
 def add_dedup_mode_arg(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--dedup-mode", choices=("rank", "server"), default="rank",
-        help="Deduplicate by rank or by a group of eight ranks (requires URMA).",
+        help="Deduplicate by rank or by server (A3 MTE, A5 MTE/URMA).",
     )
 
 
 def validate_dedup_mode(dedup_mode: str, use_udma: bool, ranks: int) -> None:
     if dedup_mode != "server":
         return
-    from npu_patch.planning import RANKS_PER_SERVER
+    from npu_patch import _C
 
-    local_ranks = min(ranks, int(os.environ.get("LOCAL_WORLD_SIZE", ranks)))
-    if not use_udma or ranks % RANKS_PER_SERVER or local_ranks % RANKS_PER_SERVER:
-        raise SystemExit("--dedup-mode server requires URMA and complete eight-rank servers")
+    width = _C.SERVER_RANKS_PER_DOMAIN
+    local_ranks = int(os.environ.get("LOCAL_WORLD_SIZE", ranks))
+    if ranks % width:
+        raise SystemExit(f"server mode requires complete {width}-rank domains")
+    if use_udma:
+        # Keep the URMA domain check here. Dispatch enforces its own rank limits.
+        if not _C.UDMA_AVAILABLE or min(ranks, local_ranks) % width:
+            raise SystemExit(f"server mode requires URMA and complete {width}-rank servers")
+    elif not _C.MTE_SERVER_DEDUP or local_ranks != width:
+        raise SystemExit(f"MTE server mode requires a supported build and {width} ranks per host")
 
 
 def add_common_args(parser: argparse.ArgumentParser) -> None:

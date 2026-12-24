@@ -1,6 +1,7 @@
 #include <torch/extension.h>
 
 #include "acl_shared_buffer.h"
+#include "ascend_moonep/kernels/arch_config.h"
 #include "barrier.h"
 #include "launcher.h"
 #include "shmem.h"
@@ -12,11 +13,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.attr("SHMEM_BUFFER_OPTIONAL_ATTR_ABI_BYTES") =
         py::int_(sizeof(aclshmemx_buffer_optional_attr_t));
 
-#if defined(ASCEND_MOONEP_ARCH_A3)
-    m.attr("A3_SERVER_DEDUP") = py::bool_(true);
-#else
-    m.attr("A3_SERVER_DEDUP") = py::bool_(false);
-#endif
+    m.attr("A3_SERVER_DEDUP") = py::bool_(A3ServerAvailable());
+    m.attr("UDMA_AVAILABLE") = py::bool_(ascend_moonep::kUdmaAvailable);
+    m.attr("MTE_SERVER_DEDUP") = py::bool_(ascend_moonep::kMteServerAvailable);
+    m.attr("SERVER_RANKS_PER_DOMAIN") = py::int_(ascend_moonep::kServerRanksPerDomain);
     using py::arg;
     m.def("_set_world_barrier_policy", &ascend_moonep::SetWorldBarrierPolicy,
           arg("mode"), arg("num_sms"), arg("validate_only") = false);

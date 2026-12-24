@@ -214,7 +214,7 @@ PlanningWorkspaceLayout MakePlanningWorkspaceLayout(
 #if defined(ASCEND_MOONEP_ARCH_A3)
     if (server_dedup) {
         TORCH_CHECK(num_experts > 0 && num_experts <= 1024, "A3 server planning requires 0<E<=1024");
-        CheckA3ServerShape(num_tokens, num_topk, world_size, core_num);
+        CheckMteServerShape(num_tokens, num_topk, world_size, core_num);
     }
 #endif
 

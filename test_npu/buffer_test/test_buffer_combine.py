@@ -146,10 +146,17 @@ LIFETIME_S, LIFETIME_K, LIFETIME_H = 64, 4, 1024
 LIFETIME_ROUNDS = 12
 
 
-def _lifetime_hidden(rank: int, S: int, H: int, iteration: int) -> torch.Tensor:
-    # The per-round offset is far above the check tolerance: a shard slot left
-    # behind by the neighbouring round cannot pass the combine check.
-    return (hidden_sh_for(rank, S, H).float() + 8.0 * iteration).to(torch.bfloat16)
+def _lifetime_hidden(rank: int, S: int, H: int, iteration: int, *, server: bool = False) -> torch.Tensor:
+    if not server:
+        return (hidden_sh_for(rank, S, H).float() + 8.0 * iteration).to(torch.bfloat16)
+    # Sixteen bit positions identify the source row (64 tokens, up to 1024 ranks).
+    # Rotate the round code across columns so every round differs in every column.
+    # Values 1..24 keep every partial sum exact in BF16, even for K=8 (max 192).
+    row = rank * S + torch.arange(S)[:, None]
+    col = torch.arange(H)
+    source_bit = (row >> (col % 16)) & 1
+    round_code = (col + iteration) % LIFETIME_ROUNDS
+    return (2 * round_code + 1 + source_bit).to(torch.bfloat16)
 
 
 def _lifetime_weights(rank: int, S: int, K: int, iteration: int) -> torch.Tensor:
@@ -178,7 +185,7 @@ def run_lifetime_case(rank: int, local_rank: int, R: int, use_udma: bool,
 
         # Round 0 plans with the ordinary host-synchronized path; the plan is
         # reused by every later round (same routing, changing payload).
-        hidden = _lifetime_hidden(rank, S, H, 0).to(dev)
+        hidden = _lifetime_hidden(rank, S, H, 0, server=dedup_mode == "server").to(dev)
         weights = _lifetime_weights(rank, S, K, 0).to(dev)
         hidden_nvsh, weights_nvs, _cu, plan = buffer.dispatch(
             hidden, weights, topk_experts_sk=topk_this, tokens_per_expert=tpe_this)
@@ -191,7 +198,7 @@ def run_lifetime_case(rank: int, local_rank: int, R: int, use_udma: bool,
         # remote-read final-use fence) is the only thing separating a rank's
         # next dispatch from a slower peer's still-running shard reads.
         for iteration in range(1, LIFETIME_ROUNDS):
-            hidden = _lifetime_hidden(rank, S, H, iteration).to(dev)
+            hidden = _lifetime_hidden(rank, S, H, iteration, server=dedup_mode == "server").to(dev)
             weights = _lifetime_weights(rank, S, K, iteration).to(dev)
             hidden_nvsh, weights_nvs, _cu, _plan = buffer.dispatch(
                 hidden, weights, plan=plan, inter_rank_sync=False)
@@ -239,9 +246,9 @@ def test_combine_shard_lifetime(dist_env, use_udma, dedup_mode):
         a3_server = bool(getattr(_C, "A3_SERVER_DEDUP", False))
         if a3_server and use_udma:
             pytest.skip("A3 server uses MTE")
-        if not use_udma and not a3_server:
-            pytest.skip("MTE server requires an A3 server build")
-        domain = 16 if a3_server else 8
+        if not use_udma and not _C.MTE_SERVER_DEDUP:
+            pytest.skip("MTE server is unavailable in this build")
+        domain = _C.SERVER_RANKS_PER_DOMAIN
         if R % domain:
             pytest.skip(f"server lifetime requires complete {domain}-rank domains")
     if rank == 0:

@@ -124,7 +124,7 @@ def _check_combine_inputs(
     if not isinstance(plan, MoonEPCommPlan):
         raise TypeError("plan must be a MoonEPCommPlan")
 
-    use_udma = _env_use_udma("combine")
+    use_udma = ctx['_combine_use_udma'] if '_combine_use_udma' in ctx else _env_use_udma("combine")
     # Server dedup consumes the Buffer's symmetric PUT workspace; the legacy
     # rank-level kernel keeps its own rank-local gather workspace in the op.
     server_dedup = plan.dedup_mode == "server"
@@ -281,7 +281,8 @@ def launch_combine_prepared(ctx, output_sh, plan, execution_plan, output_sk=None
     if not isinstance(execution_plan, CombineExecutionPlan):
         raise TypeError('execution_plan must be returned by prepare_combine_plan')
     from .launchers import _env_use_udma
-    if not _env_use_udma('combine'):
+    use_udma = ctx['_combine_use_udma'] if '_combine_use_udma' in ctx else _env_use_udma('combine')
+    if not use_udma:
         raise ValueError('execution plans require UDMA combine')
     execution_plan.validate(ctx, plan)
     stream = torch_npu.npu.current_stream()

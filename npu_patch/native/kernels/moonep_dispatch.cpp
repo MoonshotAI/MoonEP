@@ -765,7 +765,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void moonep_dispa
 
     __gm__ bf16_t* hbuf = reinterpret_cast<__gm__ bf16_t*>(hidden_buf_gm);
 
-#if defined(ASCEND_MOONEP_ARCH_A3)
+#if defined(ASCEND_MOONEP_ARCH_A3) || (defined(ASCEND_MOONEP_ARCH_A5) && defined(ASCEND_MOONEP_UDMA))
     if (tiling.server_dedup != 0) {
         PlanEpiloguePhase<bf16_t, true>(ub_base, hbuf, dgrp, dloff, dcnt,
             H, NvS, core_idx, core_count, tiling.rank, tiling.R);

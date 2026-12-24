@@ -1,4 +1,4 @@
-"""Opt-in torchrun script for the new A3 public-API integration.
+"""Opt-in torchrun script for A3 and A5 MTE public-API integration.
 
 This is a correctness check, not a performance benchmark. Each dedup mode
 requires a fresh process group. No implicit download,
@@ -32,23 +32,24 @@ def main():
     from npu_patch import Buffer, ShmemRuntime, _C
     from npu_patch._device import local_device_index
 
-    if not getattr(_C, 'A3_SERVER_DEDUP', False):
-        raise RuntimeError('This test requires the new A3 MTE server dedup extension build')
+    if not _C.MTE_SERVER_DEDUP:
+        raise RuntimeError('This test requires a build with MTE server support')
     local_rank = int(os.environ['LOCAL_RANK'])
     torch.npu.set_device(local_device_index(local_rank))
     dist.init_process_group('gloo', timeout=timedelta(minutes=5))
     rank, world = dist.get_rank(), dist.get_world_size()
-    if world not in (16, 32) or int(os.environ['LOCAL_WORLD_SIZE']) != 16:
-        raise RuntimeError('Requires a full 16-die A3 server, single16 or dual32')
+    width = _C.SERVER_RANKS_PER_DOMAIN
+    if world not in (width, 2 * width) or int(os.environ['LOCAL_WORLD_SIZE']) != width:
+        raise RuntimeError('Requires one or two complete hosts')
     roster = [None]*world
     dist.all_gather_object(roster, {'rank': rank, 'local_rank': local_rank,
                                   'host': socket.gethostname(), 'device': torch.npu.current_device()})
-    for base in range(0, world, 16):
-        rows = roster[base:base+16]
-        if len({x['host'] for x in rows}) != 1 or sorted(x['local_rank'] for x in rows) != list(range(16)):
-            raise RuntimeError('A3 server domains must be full contiguous host-local groups of16')
-    if len({x['host'] for x in roster}) != world//16:
-        raise RuntimeError('Requested single16/dual32 topology does not match the actual host roster')
+    for base in range(0, world, width):
+        rows = roster[base:base+width]
+        if len({x['host'] for x in rows}) != 1 or sorted(x['local_rank'] for x in rows) != list(range(width)):
+            raise RuntimeError('Server domains must be complete contiguous host-local groups')
+    if len({x['host'] for x in roster}) != world//width:
+        raise RuntimeError('Requested topology does not match the actual host roster')
     output = args.output_dir
     output.mkdir(parents=True, exist_ok=True)
     result_path = output / f'rank_{rank:03d}.json'
@@ -59,7 +60,7 @@ def main():
         reports = [None]*world
         dist.all_gather_object(reports, errors[:20])
         if any(reports):
-            raise RuntimeError('A3 integration correctness failed: ' + repr(reports))
+            raise RuntimeError('MTE integration correctness failed: ' + repr(reports))
 
     S, H, K, E, B = 32, 256, 16, world*2, 2
     buffer = Buffer(S, H, K, E, world, B=B, num_sms=32, group=dist.group.WORLD,
@@ -95,7 +96,7 @@ def main():
             all_plans = [None]*world
             dist.all_gather_object(all_plans, row)
             errors, owned = inspect_plan(all_plans, topk_all, rank=rank, S=S, K=K, E=E, B=B,
-                                          rps=16 if args.dedup_mode == 'server' else 1)
+                                          rps=width if args.dedup_mode == 'server' else 1)
             actual_h, actual_w = h.cpu(), w.cpu() if w is not None else None
             expert_cpu = torch.zeros(S*K, H, dtype=torch.bfloat16)
             expert_w = torch.zeros(S*K, dtype=torch.float32) if with_weights else None
@@ -139,7 +140,8 @@ def main():
         json.dump(result, f, indent=2)
         f.write('\n')
     dist.barrier()
-    print(f'A3_SERVER_DEDUP_SMOKE_PASS rank={rank}/{world} mode={args.dedup_mode}', flush=True)
+    product = 'A3' if _C.A3_SERVER_DEDUP else 'A5'
+    print(f'{product}_SERVER_DEDUP_SMOKE_PASS rank={rank}/{world} mode={args.dedup_mode}', flush=True)
     dist.destroy_process_group()
 
 

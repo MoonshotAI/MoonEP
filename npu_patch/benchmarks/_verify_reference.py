@@ -8,7 +8,7 @@ reference needs ~1 minute per MaxVio point at benchmark scale
 (R=8, S=8192, K=16, E=1024), while these models run in ~1 s.
 
 The dedup domain is a parameter (``dedup_mode``): ``rank`` dedups per
-destination rank (the Buffer default) and ``server`` dedups per 8-rank server,
+destination rank (the Buffer default) and ``server`` dedups per server (16 ranks on A3, 8 on A5),
 where groups are owned by the primary's rank and the duplicate table stores
 full ``dest * NvS + loff`` addresses so members may live on sibling ranks.
 
@@ -23,7 +23,7 @@ from dataclasses import dataclass
 
 import torch
 
-# An Ascend server is 8 consecutive ranks; see npu_patch.planning.RANKS_PER_SERVER.
+# A5 default for standalone callers. The benchmark passes the Buffer domain width.
 RANKS_PER_SERVER = 8
 
 # Bound the [chunk, R] destination-search workspace of the route model: a
@@ -172,17 +172,20 @@ def plan_layout(
 
 
 def _first_route_per_domain(
-    dest_sk: torch.Tensor, ranks_per_server: int = 1
+    dest_sk: torch.Tensor, ranks_per_server: int = 1, *, a3_server: bool = False
 ) -> torch.Tensor:
-    """``[S, K]`` bool: first top-k route of each token into a dedup domain.
-
-    Stable: the first entry in top-k order is canonical; later routes into the
-    same domain (one rank, or one 8-rank server) are duplicates.  Matches the
-    planning kernel's ``DedupRouteTileSimt`` (first positive route per token and
-    domain wins, later ones are encoded as ``~raw``).
-    """
+    """Pick the first route per domain, using majority and cyclic tie-breaking on A3."""
     domain = dest_sk if ranks_per_server == 1 else dest_sk // ranks_per_server
-    order = torch.argsort(domain, dim=1, stable=True)
+    key = domain
+    if a3_server:
+        # A3: sort by domain, decreasing multiplicity, then cyclic distance.
+        # K - count is in [0, K), so adjacent domains cannot interleave.
+        K = dest_sk.size(1)
+        count = (dest_sk[:, :, None] == dest_sk[:, None, :]).sum(dim=2)
+        token = torch.arange(dest_sk.size(0), device=dest_sk.device)[:, None]
+        distance = (dest_sk - token) % ranks_per_server
+        key = (domain.long() * K + (K - count)) * ranks_per_server + distance
+    order = torch.argsort(key, dim=1, stable=True)
     sorted_domain = domain.gather(1, order)
     first_sorted = torch.ones_like(sorted_domain, dtype=torch.bool)
     first_sorted[:, 1:] = sorted_domain[:, 1:] != sorted_domain[:, :-1]
@@ -205,12 +208,13 @@ def _route_destinations(
     *,
     dedup_mode: str = "rank",
     ranks_per_server: int = RANKS_PER_SERVER,
+    a3_server: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Expected per-route destination/loff/canonical flags for every rank.
 
     Returns ``(dest, loff, canonical, raw)``, each ``[R, N]`` with
     ``N = S * K``: destination rank, offset inside the destination layout,
-    first-route-to-dedup-domain flag (canonical vs duplicate) and the
+    primary-route flag (canonical vs duplicate) and the
     un-encoded ``dest * NvS + loff``.
     """
     R, S, K = topk_all.shape
@@ -248,7 +252,7 @@ def _route_destinations(
         )
         loff[r] = expert_off[d, experts] + g - prev_alloc
         canonical[r] = _first_route_per_domain(
-            d.view(S, K), domain_width
+            d.view(S, K), domain_width, a3_server=a3_server and dedup_mode == "server"
         ).reshape(-1)
 
     raw = dest * NvS + loff
@@ -256,7 +260,7 @@ def _route_destinations(
 
 
 def encode_dst(raw: torch.Tensor, canonical: torch.Tensor) -> torch.Tensor:
-    """Apply the duplicate encoding: later routes store ``-raw - 1``."""
+    """Apply the duplicate encoding: non-primary routes store ``-raw - 1``."""
     return torch.where(canonical, raw, -raw - 1)
 
 
@@ -511,6 +515,7 @@ def plan_expectation(
     NvS: int,
     dedup_mode: str = "rank",
     ranks_per_server: int = RANKS_PER_SERVER,
+    a3_server: bool = False,
 ) -> PlanExpectation:
     """Build the expected plan for every rank from the full routing."""
     topk_all = topk_all.to(torch.int64)
@@ -524,7 +529,7 @@ def plan_expectation(
     cu_seqlens, expert_off = plan_layout(alloc, experts_to_copy, R, E, B)
     dest, loff, canonical, raw = _route_destinations(
         topk_all, tpe_all, alloc, expert_off, NvS,
-        dedup_mode=dedup_mode, ranks_per_server=ranks_per_server,
+        dedup_mode=dedup_mode, ranks_per_server=ranks_per_server, a3_server=a3_server,
     )
     dst = encode_dst(raw, canonical)
     pairs, counts = dedup_pairs(

@@ -112,7 +112,7 @@ def _validate_dedup_config(
     ranks_per_server: int | None,
     R: int,
     udma_supported: bool,
-    a3_server_available: bool = False,
+    mte_server_available: bool = False,
 ) -> int:
     """Validate the Buffer-level dedup domain.
 
@@ -124,7 +124,7 @@ def _validate_dedup_config(
     ``combine_use_udma=True``), and dispatch/combine validate their own engine
     at the call site.
     """
-    expected = 16 if a3_server_available and dedup_mode == "server" else RANKS_PER_SERVER
+    expected = _C.SERVER_RANKS_PER_DOMAIN if dedup_mode == "server" else RANKS_PER_SERVER
     if ranks_per_server is None:
         ranks_per_server = expected
     if dedup_mode not in ("rank", "server"):
@@ -148,26 +148,10 @@ def _validate_dedup_config(
         raise ValueError(
             f"server dedup requires num_ep_ranks divisible by "
             f"{ranks_per_server}, got {R}")
-    if not udma_supported and not a3_server_available:
+    if not udma_supported and not mte_server_available:
         raise RuntimeError(
-            "server dedup requires an A3 MTE server dedup or A5 UDMA build")
+            "server dedup requires an A3 or A5 build")
     return ranks_per_server
-
-
-def validate_a3_server(S, H, K, E, R, B, num_sms):
-    for name, value in [('S', S), ('H', H), ('K', K), ('E', E), ('R', R), ('B', B), ('num_sms', num_sms)]:
-        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-            raise ValueError(f'{name} must be a positive int')
-    if E > 1024:
-        raise ValueError('A3 MTE server dedup requires E <=1024')
-    if H % 16 or H > 7168 or K not in (8, 16):
-        raise ValueError('A3 MTE server dedup requires H multiple of 16 <=7168 and K=8/16')
-    if R > 1024 or R % 16 or E % R or B != E // R:
-        raise ValueError('A3 MTE server dedup requires R divisible by16 <=1024 and B=E/R')
-    if num_sms != 32:
-        raise ValueError('A3 MTE server dedup requires num_sms=32')
-    if S > ((1 << 31) - 32) // K // R or R * E >= (1 << 31):
-        raise ValueError('A3 MTE server dedup route/workspace indices exceed signed int32')
 
 
 def _validate_plan_layout(ctx: dict, plan: MoonEPCommPlan) -> None:
@@ -290,14 +274,10 @@ def _create_context(
     props = torch.npu.get_device_properties(device)
     max_sms = getattr(props, "multi_processor_count", 32)
     num_sms_dedup = _num_sms_dedup_from_env(max_sms)
-    a3_server_available = bool(getattr(_C, 'A3_SERVER_DEDUP', False))
-    udma_supported = not a3_server_available and _is_ascend950(device, props)
+    udma_supported = _C.UDMA_AVAILABLE and _is_ascend950(device, props)
     ranks_per_server = _validate_dedup_config(
-        dedup_mode, ranks_per_server, R, udma_supported, a3_server_available)
+        dedup_mode, ranks_per_server, R, udma_supported, _C.MTE_SERVER_DEDUP)
     server_dedup = dedup_mode == "server"
-    a3_server_enabled = a3_server_available and server_dedup
-    if a3_server_enabled:
-        validate_a3_server(S, H, K, E, R, E // R if B is None else B, num_sms)
 
     ctx_udma_flags = {'planning': False, 'dispatch': True, 'combine': True,
                       'prefetch': True, 'grad_reduce': True}
@@ -306,6 +286,21 @@ def _create_context(
         requested_udma.update({name: bool(value) for name, value in udma_flags.items()})
     effective_udma = {name: bool(udma_supported and ctx_udma_flags[name] and requested_udma[name])
                       for name in ctx_udma_flags}
+    epn = E // R
+    if B is None:
+        B = epn
+    if server_dedup and not (effective_udma['dispatch'] or effective_udma['combine']):
+        # Shared MTE buffer bounds, checked before any symmetric allocation.
+        if any(isinstance(x, bool) or not isinstance(x, int) or x <= 0
+               for x in (S, H, K, E, R, num_sms, B)):
+            raise ValueError("MTE server dimensions must be positive integers")
+        if E > 1024 or E % R or B != epn:
+            raise ValueError("MTE server requires E <= 1024, E divisible by R and B=E/R")
+        # Allow for the largest rounded partition before num_sms is clamped.
+        if S > ((1 << 31) - 56) // K // R:
+            raise ValueError("MTE server indices exceed signed int32")
+        if H % 16 or H > 7168 or K not in (8, 16):
+            raise ValueError("MTE server requires H aligned to 16 and <= 7168, K=8/16")
     if any(effective_udma.values()):
         warnings.warn(f'MoonEP URMA enabled; using num_sms=32 (requested {num_sms})',
                       RuntimeWarning, stacklevel=3)
@@ -318,12 +313,9 @@ def _create_context(
                       RuntimeWarning, stacklevel=3)
         num_sms = bounded
 
-    epn = E // R
     assert E % R == 0, f"E ({E}) must be divisible by R ({R})"
     assert isinstance(token_padding, int) and token_padding > 0, \
         f"token_padding must be a positive int, got {token_padding}"
-    if B is None:
-        B = epn
     assert isinstance(B, int) and B > 0, f"B must be a positive int, got {B}"
 
     # Ascend: no token-padding / expert-alignment padding and no 2 MiB-aligned
@@ -366,9 +358,8 @@ def _create_context(
     # Combine owns a separate grant/done cacheline pool.  Keeping this distinct
     # from dispatch prevents the two protocols from sharing flag generations or
     # becoming coupled through their unrelated layouts.
-    # A5 launchers read process-wide UDMA flags that another Buffer can change.
-    # Keep full server sync regions on A5 even when this Buffer disabled UDMA.
-    server_sync = server_dedup and not a3_server_available
+    # Keep full server sync regions for standalone A5 launchers.
+    server_sync = server_dedup and _C.UDMA_AVAILABLE
     combine_sync_bytes = R * _COMBINE_SYNC_BYTES_PER_RANK
     if server_sync:
         combine_sync_bytes = R * _SERVER_COMBINE_SYNC_BYTES_PER_RANK + _SERVER_COMBINE_LOCAL_SYNC_BYTES
@@ -419,7 +410,6 @@ def _create_context(
         'num_sms_dedup': num_sms_dedup,
         'dedup_mode': dedup_mode,
         'ranks_per_server': ranks_per_server,
-        '_a3_server': a3_server_enabled,
         'device': device,
         '_udma_supported': udma_supported,
         '_udma_ctx_flags': ctx_udma_flags,
@@ -1359,10 +1349,8 @@ class Buffer:
         carrier capacity before including it in downstream computation.
         """
         ctx = self._require_ctx()
-        if ctx['dedup_mode'] == 'server' and not ctx.get('_a3_server', False):
+        if ctx['dedup_mode'] == 'server' and ctx['_dispatch_use_udma']:
             validate_server_dispatch_ranks(int(ctx['R']))
-            if not ctx['_dispatch_use_udma']:
-                raise ValueError('server dedup requires UDMA dispatch')
 
         comm_buffers = getattr(self, '_comm_buffers', None)
         self._ensure_shmem_views()

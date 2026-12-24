@@ -20,11 +20,32 @@ inline constexpr uint32_t kPlanningUbSizeBytes = 216 * 1024;
 inline constexpr uint32_t kPlanningUbSizeBytes = 192 * 1024;
 #endif
 
-// Physical server domain; rank-mode metadata is unchanged.
-#if defined(ASCEND_MOONEP_ARCH_A3)
-inline constexpr uint32_t kServerRanksPerDomain = 16;
+// A5 MTE consumes the SIMT server plan built with UDMA support.
+#if defined(ASCEND_MOONEP_ARCH_A3) || (defined(ASCEND_MOONEP_ARCH_A5) && defined(ASCEND_MOONEP_UDMA))
+inline constexpr bool kMteServerAvailable = true;
 #else
-inline constexpr uint32_t kServerRanksPerDomain = 8;
+inline constexpr bool kMteServerAvailable = false;
+#endif
+
+#if defined(ASCEND_MOONEP_ARCH_A5) && defined(ASCEND_MOONEP_UDMA)
+inline constexpr bool kUdmaAvailable = true;
+#else
+inline constexpr bool kUdmaAvailable = false;
+#endif
+
+// Physical server domain; rank-mode metadata is unchanged.
+#ifndef ASCEND_MOONEP_RANKS_PER_SERVER
+#if defined(ASCEND_MOONEP_ARCH_A3)
+#define ASCEND_MOONEP_RANKS_PER_SERVER 16
+#else
+#define ASCEND_MOONEP_RANKS_PER_SERVER 8
+#endif
+#endif
+inline constexpr uint32_t kServerRanksPerDomain = ASCEND_MOONEP_RANKS_PER_SERVER;
+#if defined(ASCEND_MOONEP_ARCH_A3)
+static_assert(kServerRanksPerDomain == 8 || kServerRanksPerDomain == 16, "Unsupported A3 server domain");
+#else
+static_assert(kServerRanksPerDomain == 8, "SIMT server planning requires 8 ranks per domain");
 #endif
 
 } // namespace ascend_moonep

@@ -47,7 +47,6 @@ void MoonEPCombine(
     int64_t rank,
     bool use_udma,
     int64_t num_sms) {
-    (void)use_udma;
     TORCH_CHECK(num_sms > 0 &&
                     static_cast<uint64_t>(num_sms) <= std::numeric_limits<uint32_t>::max(),
                 "num_sms must be a positive uint32 launch width");
@@ -120,14 +119,14 @@ void MoonEPCombine(
                 dup_groups.size(0) == N && dup_groups.size(1) == 3,
                 "dup_groups must be int32 [S*K, 3]");
     const bool server = dup_counts.dim() == 1 && dup_counts.numel() == R + 2;
-    TORCH_CHECK(!server || A3ServerAvailable(), "MTE server combine requires the A3 MTE server dedup build");
+    TORCH_CHECK(!server || ascend_moonep::kMteServerAvailable, "MTE server combine requires A3 or A5");
     const int64_t capacity = server ? ascend_moonep::kServerRanksPerDomain * N : N;
     TORCH_CHECK(dup_loffs.scalar_type() == torch::kInt32 &&
                 dup_loffs.dim() == 1 && dup_loffs.size(0) == capacity,
                 "dup_loffs has incorrect capacity for the selected dedup mode");
     TORCH_CHECK(dup_counts.scalar_type() == torch::kInt32 &&
                 dup_counts.dim() == 1 && dup_counts.size(0) == (server ? R + 2 : 2),
-                "dup_counts must be int32 [2] or A3 server [R+2]");
+                "dup_counts must be int32 [2] or server [R+2]");
 
     TORCH_CHECK(H % 16 == 0, "H must be multiple of 16");
     TORCH_CHECK(static_cast<uint64_t>(H) * 10 + 256 <= 192ull * 1024ull,
@@ -139,13 +138,11 @@ void MoonEPCombine(
     const torch::Tensor& route_weights_sk_arg =
         with_weight ? *route_weights_sk_out : hidden_sk_out;
 
-#if defined(ASCEND_MOONEP_ARCH_A3)
     if (server) {
-        TORCH_CHECK(!use_udma, "A3 server combine uses MTE");
-        CheckA3ServerShape(S, K, R, num_sms);
-        TORCH_CHECK(H <= 7168, "A3 server combine requires H <=7168");
+        TORCH_CHECK(!use_udma, "UDMA server combine requires the prepared launcher");
+        CheckMteServerShape(S, K, R, num_sms);
+        TORCH_CHECK(H <= 7168 && H % 16 == 0, "MTE server combine requires H aligned to 16 and <=7168");
     }
-#endif
     MoonEPCombineTilingData tiling{};
     tiling.rank = static_cast<uint32_t>(rank);
     tiling.world_size = static_cast<uint32_t>(R);

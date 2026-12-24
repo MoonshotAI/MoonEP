@@ -183,6 +183,7 @@ class DispatchOp(KernelOp):
             int(ctx["rank"]),
             num_sms=self.num_sms,
             server_dedup=plan.dedup_mode == "server",
+            use_udma=ctx.get('_dispatch_use_udma'),
         )
 
     def compute_profile(self, ctx, hidden_sh, route_weights_sk, plan,
@@ -209,6 +210,7 @@ class DispatchOp(KernelOp):
             int(ctx["R"]),
             int(ctx["rank"]),
             plan.dedup_mode == "server",
+            use_udma=ctx.get('_dispatch_use_udma'),
         )
 
 
@@ -222,16 +224,14 @@ class CombineOp(KernelOp):
       - optional weight gather from ``ctx['weights_buf']`` into user-facing
         output_sk [S, K] fp32
       - launcher selects native / legacy-rank UDMA / server-dedup UDMA
-        from the environment and the plan's dedup mode
+        from the Buffer transport and the plan's dedup mode
       - MTE launch width follows self.num_sms; UDMA keeps its fixed schedule
     """
 
     def compute(self, ctx, output_sh, plan, output_sk=None,
                 shmem_instance_id: int = 0):
         server_dedup = plan.dedup_mode == "server"
-        if server_dedup and not ctx.get('_a3_server', False):
-            if not ctx['_combine_use_udma']:
-                raise ValueError('server dedup requires UDMA combine')
+        if server_dedup and ctx['_combine_use_udma']:
             from .combine import launch_combine_prepared
             if plan.combine_execution_plan is None:
                 raise ValueError('UDMA combine requires PlanningOp to generate its execution plan first')
@@ -257,6 +257,7 @@ class CombineOp(KernelOp):
             int(ctx["R"]),
             int(ctx["rank"]),
             num_sms=self.num_sms,
+            use_udma=ctx.get('_combine_use_udma'),
         )
 
 

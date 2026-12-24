@@ -149,12 +149,14 @@ def launch_dispatch_op(
     rank: int,
     num_sms: int = 32,
     server_dedup: bool = False,
+    use_udma: bool | None = None,
 ) -> None:
     """Launch dispatch; num_sms controls only the MTE AIV launch width."""
     global _DISPATCH
     if _DISPATCH is None:
         _DISPATCH = torch.classes.AscendMoonEP.Dispatch()
-    use_udma = _env_use_udma('dispatch')
+    if use_udma is None:
+        use_udma = _env_use_udma('dispatch')
     args = (
         hidden_sh,
         route_weights,
@@ -192,6 +194,7 @@ def launch_dispatch_profile_op(
     world_size: int,
     rank: int,
     server_dedup: bool = False,
+    use_udma: bool | None = None,
 ) -> None:
     global _DISPATCH
     if _DISPATCH is None:
@@ -212,7 +215,7 @@ def launch_dispatch_profile_op(
         num_topk,
         world_size,
         rank,
-        _env_use_udma('dispatch'),
+        _env_use_udma('dispatch') if use_udma is None else use_udma,
         bool(server_dedup),
     )
 
@@ -233,10 +236,13 @@ def launch_combine_op(
     world_size: int,
     rank: int,
     num_sms: int = 32,
+    use_udma: bool | None = None,
 ) -> None:
     """Select native/UDMA combine; num_sms controls the MTE launch width."""
     global _COMBINE, _COMBINE_UDMA
-    if _env_use_udma("combine"):
+    if use_udma is None:
+        use_udma = _env_use_udma("combine")
+    if use_udma:
         if _COMBINE_UDMA is None:
             _COMBINE_UDMA = torch.classes.AscendMoonEP.CombineUrma()
         _COMBINE_UDMA.compute(

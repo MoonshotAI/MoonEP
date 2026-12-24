@@ -10,6 +10,7 @@ from pathlib import Path
 import sys
 import types
 import unittest
+import unittest.mock
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / 'npu_patch'
@@ -24,8 +25,9 @@ def load_file(name, path):
 
 
 _policy_nodes = [n for n in ast.parse((PACKAGE / 'api.py').read_text(encoding='utf-8')).body
-                 if isinstance(n, ast.FunctionDef) and n.name in ('_validate_dedup_config', 'validate_a3_server')]
-_policy_namespace = {'RANKS_PER_SERVER': 8}
+                 if isinstance(n, ast.FunctionDef) and n.name in ('_validate_dedup_config', '_create_context')]
+_policy_namespace = {'RANKS_PER_SERVER': 8, '_C': types.SimpleNamespace(
+    UDMA_AVAILABLE=False, MTE_SERVER_DEDUP=True, SERVER_RANKS_PER_DOMAIN=16)}
 exec(compile(ast.Module(body=_policy_nodes, type_ignores=[]), 'api.py', 'exec'), _policy_namespace)
 policy = types.SimpleNamespace(**_policy_namespace)
 reference = load_file('_a3_contract_reference', ROOT / 'test_npu/mte/server_dedup_reference.py')
@@ -80,12 +82,29 @@ def make_plan(rps=8, server=True):
                 dup_counts=Tensor((R+2 if server else 2,)), ranks_per_server=rps)
 
 
+def check_buffer(S, H, K, E, R, B, num_sms):
+    """Exercise the actual Buffer validation up to the native workspace query."""
+    class WorkspaceQuery(Exception):
+        pass
+
+    query = unittest.mock.Mock(side_effect=WorkspaceQuery)
+    npu = types.SimpleNamespace(current_device=lambda: 0, get_device_properties=lambda _: None)
+    _policy_namespace.update(torch=types.SimpleNamespace(npu=npu), _num_sms_dedup_from_env=lambda _: 32,
+                             _extend_context=lambda *a, **kw: None, planning_workspace_sizes=query)
+    try:
+        policy._create_context(S, H, K, E, R, num_sms, B=B, rank=0, dedup_mode='server')
+    except WorkspaceQuery:
+        query.assert_called_once_with(S, K, E, S*K, R, num_sms, server_dedup=True)
+        return
+    raise AssertionError('Missing workspace query')
+
+
 class ContractTests(unittest.TestCase):
     def test_a3_large_experts_rejected(self):
         for R, E in [(16, 2048), (192, 44928), (1024, 32768)]:
-            with self.subTest(R=R, E=E), self.assertRaisesRegex(ValueError, 'E <=1024'):
-                policy.validate_a3_server(32, 256, 16, E, R, E // R, 32)
-        policy.validate_a3_server(32, 256, 16, 1024, 1024, 1, 32)
+            with self.subTest(R=R, E=E), self.assertRaisesRegex(ValueError, 'E <= 1024'):
+                check_buffer(32, 256, 16, E, R, E // R, 32)
+        check_buffer(32, 256, 16, 1024, 1024, None, 32)
 
     def test_standalone_combine_domain_and_capacity(self):
         """Execute the real launcher and shared API validator without an NPU."""
@@ -168,19 +187,13 @@ class ContractTests(unittest.TestCase):
                 'R': r, 'dedup_mode': 'server', '_dispatch_use_udma': True})
             with self.assertRaisesRegex(ValueError, 'up to 512'):
                 namespace['dispatch'](buffer, None)
-        # A3 has its separately validated MTE domain16 contract, not the A5
-        # aggregation limit. Exercise the actual public entry up to its first
-        # SHMEM-view operation with no device or process group.
-        for ranks in [16, 32, 528, 1024]:
+        # Neither MTE backend uses the UDMA aggregation schedule.
+        for ranks in [8, 16, 24, 32, 528, 1024]:
             buffer = types.SimpleNamespace(_require_ctx=lambda r=ranks: {
-                'R': r, 'dedup_mode': 'server', '_dispatch_use_udma': False, '_a3_server': True},
+                'R': r, 'dedup_mode': 'server', '_dispatch_use_udma': False},
                 _ensure_shmem_views=reached_views)
             with self.assertRaises(ReachedViews):
                 namespace['dispatch'](buffer, None)
-        buffer = types.SimpleNamespace(_require_ctx=lambda: {
-            'R': 32, 'dedup_mode': 'server', '_dispatch_use_udma': False})
-        with self.assertRaisesRegex(ValueError, 'requires UDMA'):
-            namespace['dispatch'](buffer, None)
 
     def test_independent_oracle_and_fault_injection(self):
         import copy
@@ -257,7 +270,8 @@ class ContractTests(unittest.TestCase):
 
     def test_domain_defaults(self):
         self.assertEqual(policy._validate_dedup_config('server', None, 32, False, True), 16)
-        self.assertEqual(policy._validate_dedup_config('server', None, 32, True, False), 8)
+        with unittest.mock.patch.object(policy._C, 'SERVER_RANKS_PER_DOMAIN', 8):
+            self.assertEqual(policy._validate_dedup_config('server', None, 32, True, False), 8)
         self.assertEqual(policy._validate_dedup_config('rank', None, 32, False, True), 8)
 
     def test_explicit_domain_is_not_rewritten(self):
@@ -272,17 +286,17 @@ class ContractTests(unittest.TestCase):
         for R in [16, 32]:
             for H in [256, 3584, 7168]:
                 for K in [8, 16]:
-                    policy.validate_a3_server(8192, H, K, 1024, R, 1024//R, 32)
+                    for num_sms in (8, 16, 32, 56):
+                        check_buffer(8192, H, K, 1024, R, 1024//R, num_sms)
 
     def test_a3_rejects_unsafe_shapes(self):
         good = [8192, 3584, 16, 1024, 32, 32, 32]
-        for index, value in [(0, True), (1, 8), (1, 7184), (2, 6), (2, 17),
-                             (3, 1023), (4, 8), (4, 1040), (5, 2), (6, 16),
-                             (0, (1 << 31)//512)]:
+        for index, value in [(0, True), (0, 1 << 22), (1, 8), (1, 7184), (2, False), (2, 0),
+                             (3, 1023), (4, 8), (4, 1040), (5, 2), (6, True)]:
             args = good.copy()
             args[index] = value
             with self.subTest(index=index, value=value), self.assertRaises(ValueError):
-                policy.validate_a3_server(*args)
+                check_buffer(*args)
 
     def test_plan_capacities_and_clone(self):
         for rps in [8, 16]:
@@ -321,18 +335,16 @@ class ContractTests(unittest.TestCase):
             namespace[node.name]({**ctx, 'dedup_mode': 'rank'}, plan)
 
     def test_a3_and_a5_config_gate(self):
-        tree = ast.parse((PACKAGE / 'api.py').read_text(encoding='utf-8'))
-        node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == '_validate_dedup_config')
-        namespace = {'RANKS_PER_SERVER': 8}
-        exec(compile(ast.Module(body=[node], type_ignores=[]), 'api.py', 'exec'), namespace)
-        gate = namespace[node.name]
+        gate = policy._validate_dedup_config
         gate('server', 16, 32, False, True)
-        gate('server', 8, 32, True)
+        with unittest.mock.patch.object(policy._C, 'SERVER_RANKS_PER_DOMAIN', 8):
+            gate('server', 8, 32, True)
         gate('rank', 8, 2, False)
         for args in [('server', 8, 32, False, True), ('server', 16, 32, True, False),
                      ('server', 16, 24, False, True), ('server', 8, 32, False, False)]:
-            with self.assertRaises((ValueError, RuntimeError, NotImplementedError)):
-                gate(*args)
+            with unittest.mock.patch.object(policy._C, 'SERVER_RANKS_PER_DOMAIN', 16 if args[-1] else 8):
+                with self.assertRaises((ValueError, RuntimeError, NotImplementedError)):
+                    gate(*args)
 
     def test_a3_headers_declare_only(self):
         import re

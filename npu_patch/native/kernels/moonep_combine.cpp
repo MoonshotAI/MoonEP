@@ -1215,7 +1215,9 @@ template <bool ServerDedup>
     GM_ADDR route_weights_sk_out,
     MoonEPCombineTilingData tiling, uint64_t ffts_config)
 {
+#if defined(ASCEND_MOONEP_ARCH_A3)
     if constexpr (ServerDedup) util_set_ffts_config(ffts_config);
+#endif
     MoonEPCombineEntry<ServerDedup>(hidden_buf, weight_buf, dst,
                        dup_groups, dup_loffs, dup_counts,
                        hidden_sk_out, route_weights_sk_out, tiling);
@@ -1250,7 +1252,7 @@ extern "C" ASCEND_MOONEP_EXPORT void moonep_combine_kernel_do(
             route_weights_sk_out,
             *td, ffts_config);
     };
-#if defined(ASCEND_MOONEP_ARCH_A3)
+#if defined(ASCEND_MOONEP_ARCH_A3) || (defined(ASCEND_MOONEP_ARCH_A5) && defined(ASCEND_MOONEP_UDMA))
     if (server_dedup) {
         launch(std::true_type{});
         return;

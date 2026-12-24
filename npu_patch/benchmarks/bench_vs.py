@@ -80,7 +80,7 @@ from _verify_reference import (
     row_fingerprint,
 )
 
-from npu_patch import Buffer, ShmemRuntime, launch_prefetch
+from npu_patch import Buffer, ShmemRuntime, _C, launch_prefetch
 from npu_patch._device import local_device_index
 from npu_patch.buffer_c import (
     create_sym_tensor_from_ptr,
@@ -516,7 +516,9 @@ class MoonEPRunner:
         ])
         try:
             exp = plan_expectation(topk_all, tpe_from_topk, rank=self.rank,
-                                   NvS=NvS, dedup_mode=self.buffer.dedup_mode)
+                                   NvS=NvS, dedup_mode=self.buffer.dedup_mode,
+                                   ranks_per_server=self.buffer.ranks_per_server,
+                                   a3_server=_C.A3_SERVER_DEDUP)
         except Exception as exc:  # local reference model; deterministic per rank
             return _report_ok(f'plan            (model error: {exc!r})', False,
                               self.rank, self.group, dev)
@@ -546,7 +548,8 @@ class MoonEPRunner:
 
         dedup_pairs_plan, dedup_counts_plan, dedup_errors = plan_dedup_pairs(
             self.plan.dup_groups.cpu(), self.plan.dup_loffs.cpu(),
-            self.plan.dup_counts.cpu(), NvS, R=R, dedup_mode=self.buffer.dedup_mode)
+            self.plan.dup_counts.cpu(), NvS, R=R, dedup_mode=self.buffer.dedup_mode,
+            ranks_per_server=self.buffer.ranks_per_server)
 
         checks = {
             'routing': torch.equal(tpe_all.to(torch.int64), tpe_from_topk),

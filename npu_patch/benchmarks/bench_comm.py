@@ -33,12 +33,9 @@ nodes) — override with ``--ep-size`` for a subgroup of ranks [0, ep). ``--prod
 runs just the production 8-card config (S=4096, K=16, E=896, H=7168).
 
 ``--dedup-mode {rank,server}`` selects the Buffer's dedup domain, fixed at
-construction (same rule as bench_vs.py). ``server`` groups 8 consecutive ranks
-into one domain, needs ``--engine urma`` (effective UDMA), ``ep % 8 == 0`` and
-``K >= 2``, and allocates the multi-GiB symmetric PUT combine workspace. The
-planner emits the fused combine execution plan, so this benchmark can time the
-server combine flow without an extra preparation step; a missing plan fails fast
-before timing.
+construction. Server domains contain 16 ranks on A3 and 8 on A5. MTE is the
+default on both platforms. Use ``--engine urma`` for UDMA on A5.
+Only UDMA Server Combine requires a separate execution plan from Planning.
 
 Every flow runs a live Ascend kernel and reports a cross-rank mean latency.
 
@@ -144,18 +141,6 @@ def bench_one(group, group_rank, R, S, K, E, H, bias_ratio, args, flows):
     output_sh = torch.empty(S, H, dtype=torch.bfloat16, device=dev)
     output_sk = torch.empty(S, K, dtype=torch.float32, device=dev)
 
-    # Server dedup combine consumes the planning-produced execution plan. Run
-    # one untimed planning here so an unsupported/missing plan fails fast with a
-    # clear message instead of an ABI error inside the timed combine loop.
-    if args.dedup_mode == "server" and any(
-            flow.startswith("combine") for flow in flows):
-        launch_planning(ctx, topk_flat, tpe, cu_seqlens, plan)
-        torch_npu.npu.synchronize()
-        if plan.combine_execution_plan is None:
-            raise RuntimeError(
-                "server dedup planning did not produce a combine execution "
-                "plan; check that combine UDMA is enabled for this Buffer")
-
     # Global expert-load imbalance (max / mean over experts, all ranks summed).
     global_tpe = tpe.to(torch.int64)
     dist.all_reduce(global_tpe, group=group)
@@ -167,6 +152,17 @@ def bench_one(group, group_rank, R, S, K, E, H, bias_ratio, args, flows):
 
     results = {}
     try:
+        # Standalone consumers need routing. Preflight UDMA Server Combine before timing.
+        udma_server_combine = use_udma and args.dedup_mode == "server" and any(
+            flow.startswith("combine") for flow in flows)
+        if udma_server_combine or ("planning" not in flows and "dispatch_fwd" not in flows):
+            launch_planning(ctx, topk_flat, tpe, cu_seqlens, plan)
+            torch_npu.npu.synchronize()
+            if udma_server_combine and plan.combine_execution_plan is None:
+                raise RuntimeError(
+                    "server dedup planning did not produce a combine execution "
+                    "plan; check that combine UDMA is enabled for this Buffer")
+
         if "planning" in flows:
             results['planning'] = measure_flow(
                 "planning", "PlanningOp",
@@ -293,7 +289,7 @@ def main():
     if rank == 0:
         print(f"=== bench_comm: world={world_size} ep={ep} nodesize={local_rank} "
               f"flows={flows} configs={len(configs)} "
-              f"dedup={args.dedup_mode} engine={args.engine} ===", flush=True)
+              f"dedup={args.dedup_mode} engine={'urma' if args.use_udma else 'ubmem'} ===", flush=True)
 
     # shmem init lives inside each config's bench_one: construct Buffer ->
     # ShmemRuntime.init_with_buffer -> run -> destroy -> finalize -> reset

@@ -53,7 +53,7 @@ CheckedDispatchArgs CheckDispatchArgs(
     bool use_udma,
     bool server_dedup) {
 
-    if (server_dedup && !A3ServerAvailable()) {
+    if (server_dedup && use_udma) {
         TORCH_CHECK(R == kMoonEPDispatchRanksPerServer ||
                     (R >= kMoonEPServerDispatchGroupWidth && R <= kMoonEPServerDispatchMaxRanks &&
                      R % kMoonEPServerDispatchGroupWidth == 0),
@@ -134,14 +134,16 @@ CheckedDispatchArgs CheckDispatchArgs(
                 dup_groups.dim() == 2 &&
                 dup_groups.size(0) == NvS && dup_groups.size(1) == 3,
                 "dup_groups must be int32 [NvS, 3]");
-    // A3 MTE and A5 UDMA server plans both carry a per-source group prefix.
+    // All server plans carry a per-source group prefix.
     const bool counts_server_dedup = dup_counts.dim() == 1 && dup_counts.size(0) == R + 2;
     TORCH_CHECK(server_dedup == counts_server_dedup,
                 "dispatch dedup mode must match the plan tables: plan has ",
                 counts_server_dedup ? "server" : "rank",
                 " dedup tables");
     const bool server_dedup_tables = counts_server_dedup;
-    TORCH_CHECK(!server_dedup_tables || use_udma || A3ServerAvailable(), "server dedup requires A3 MTE or A5 UDMA dispatch");
+    TORCH_CHECK(!server_dedup_tables || (use_udma ? ascend_moonep::kUdmaAvailable
+                                                 : ascend_moonep::kMteServerAvailable),
+                "unsupported server dispatch engine for this build");
     TORCH_CHECK(!server_dedup_tables || R % ascend_moonep::kServerRanksPerDomain == 0,
                 "server dispatch requires R divisible by ", ascend_moonep::kServerRanksPerDomain, ", got ", R);
     const int64_t dup_capacity = server_dedup_tables ? ascend_moonep::kServerRanksPerDomain * NvS : NvS;
@@ -215,15 +217,12 @@ MoonEPDispatch(
         hidden_sh, route_weights, dst, dup_groups, dup_loffs, dup_counts,
         hidden_buf, route_weights_buf, S, H, K, R, rank, use_udma, server_dedup);
 
-#if defined(ASCEND_MOONEP_ARCH_A3)
-    if (server_dedup) {
-        TORCH_CHECK(!use_udma, "A3 server dispatch uses MTE");
-        CheckA3ServerShape(S, K, R, num_sms);
-        TORCH_CHECK(H <= 7168 && H % 16 == 0, "A3 server dispatch requires H aligned to 16 and <=7168");
+    if (server_dedup && !use_udma) {
+        CheckMteServerShape(S, K, R, num_sms);
+        TORCH_CHECK(H <= 7168 && H % 16 == 0, "MTE server dispatch requires H aligned to 16 and <=7168");
     }
-#endif
     if (!use_udma) {
-        // MTE path: rank dedup and A3 server dedup, without UDMA messaging.
+        // MTE path: rank dedup and server dedup, without UDMA messaging.
         TORCH_CHECK(num_sms > 0 &&
                         static_cast<uint64_t>(num_sms) <= std::numeric_limits<uint32_t>::max(),
                     "num_sms must be a positive uint32 launch width");
@@ -278,8 +277,8 @@ MoonEPDispatchProfile(
     CheckNpuContiguous(profile_cycles, "profile_cycles");
     CheckSameDevice(profile_cycles, hidden_sh, "profile_cycles");
 
-    TORCH_CHECK(!(A3ServerAvailable() && server_dedup),
-                "A3 MTE server dedup does not implement the A5 UDMA DispatchProfile ABI");
+    TORCH_CHECK(!server_dedup || use_udma,
+                "MTE server dedup does not implement the A5 UDMA DispatchProfile ABI");
     if (use_udma) {
         TORCH_CHECK(profile_cycles.scalar_type() == torch::kInt64 &&
                     profile_cycles.dim() == 2 &&

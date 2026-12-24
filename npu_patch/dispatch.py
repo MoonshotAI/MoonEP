@@ -102,8 +102,6 @@ def _check_dispatch_inputs(
     rps = ctx.get('ranks_per_server', RANKS_PER_SERVER)
     if server_dedup and (plan.ranks_per_server != rps or R % rps):
         raise ValueError('plan must match the complete server domains of this Buffer')
-    if server_dedup and not (ctx.get("_dispatch_use_udma", False) or ctx.get('_a3_server', False)):
-        raise ValueError("server dedup requires A3 MTE server dedup or A5 UDMA dispatch")
     dup_capacity = rps * NvS if server_dedup else NvS
     count_size = R + 2 if server_dedup else 2
     _check_tensor(

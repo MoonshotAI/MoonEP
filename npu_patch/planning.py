@@ -225,7 +225,8 @@ def prepare_combine_plan(ctx, plan, *, storage=None, fused_timing=None):
     must call after routing changes; this reads metadata only, not hidden/weights.
     """
     from .launchers import _env_use_udma
-    if not _env_use_udma('combine'):
+    use_udma = ctx['_combine_use_udma'] if '_combine_use_udma' in ctx else _env_use_udma('combine')
+    if not use_udma:
         raise ValueError('execution plans require UDMA combine')
     if plan.dedup_mode != "server":
         raise ValueError(
@@ -265,7 +266,7 @@ def allocate_planning_outputs(ctx: dict):
     The dedup domain is a property of the Buffer, fixed at construction:
     ``ctx['dedup_mode']`` is ``"rank"`` (the default, same as the local
     rank-level code path) or ``"server"``, and ``ctx['ranks_per_server']`` is
-    the server size (8 by default and currently the only compiled value).
+    the compiled server size (16 on A3, 8 on A5).
     There is deliberately no per-call override: dispatching with a dedup mode
     that differs from the Buffer's would mix two workspace/layout contracts.
     Synthetic contexts that predate these keys keep the rank-level behavior.

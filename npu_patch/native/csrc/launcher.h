@@ -7,7 +7,7 @@
 #include "ascend_moonep/kernels/types.h"
 
 bool A3ServerAvailable();
-void CheckA3ServerShape(int64_t S, int64_t K, int64_t R, int64_t num_sms);
+void CheckMteServerShape(int64_t S, int64_t K, int64_t R, int64_t num_sms);
 
 void LaunchDeviceBarrierBench(int32_t iterations, int32_t block_dim);
 void SynchronizeCurrentNpuStream();

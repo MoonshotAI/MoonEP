@@ -6,6 +6,8 @@
 #   bash npu_patch/scripts/run_test.sh --use_urma            # urma engine (A5/Ascend950 only)
 #   bash npu_patch/scripts/run_test.sh --use_urma --dedup-mode server
 #   bash npu_patch/scripts/run_test.sh --soc_type Ascend910_93  # A3
+#   bash npu_patch/scripts/run_test.sh --dedup-mode server  # A5 MTE (default SoC)
+#   bash npu_patch/scripts/run_test.sh --soc_type Ascend910_93 --dedup-mode server
 #   BUILD=1 bash npu_patch/scripts/run_test.sh               # rebuild _C before running tests
 #   NPROC=4 RANK_N=4 bash npu_patch/scripts/run_test.sh      # set card count
 #   MOONEP_GROUP_SIZE=2 bash npu_patch/scripts/run_test.sh    # subgroup size for grouped e2e
@@ -14,7 +16,7 @@
 #   SOC_TYPE                    {Ascend910B|Ascend910_93|Ascend950}, default Ascend950.
 #   NPROC / RANK_N              ranks per node for torchrun / ranks for script-style tests;
 #                               default is the visible card count parsed from
-#                               ASCEND_RT_VISIBLE_DEVICES, falling back to 8 when unset.
+#                               ASCEND_RT_VISIBLE_DEVICES, falling back to 16 for A3 server and 8 otherwise.
 #   BUILD=1                     Rebuild the _C extension before tests (required after csrc/kernels changes).
 #   MOONEP_GROUP_SIZE           Cards per subgroup for grouped e2e, default 2; when NPROC is
 #                               below 2x this value the case is auto-skipped (not a failure).
@@ -94,8 +96,8 @@ case "${SOC_TYPE}" in
         exit 1 ;;
 esac
 
-if [[ "$DEDUP_MODE" == server && "$USE_URMA" != 1 ]]; then
-    echo "[ERROR] --dedup-mode server requires --use_urma"
+if [[ "$DEDUP_MODE" == server && "$USE_URMA" != 1 && "$SOC_TYPE" == Ascend910B ]]; then
+    echo "[ERROR] Server dedup requires A3 or A5"
     exit 1
 fi
 
@@ -131,9 +133,12 @@ _count_visible_devices() {
 }
 
 VISIBLE="$(_count_visible_devices)"
+if [[ "$DEDUP_MODE" == server && "$SOC_TYPE" == Ascend910_93 && -z "${ASCEND_RT_VISIBLE_DEVICES:-}" ]]; then
+    VISIBLE=16
+fi
 NPROC="${NPROC:-$VISIBLE}"
 RANK_N="${RANK_N:-$NPROC}"
-if [[ "$DEDUP_MODE" == server ]] && (( NPROC % 8 != 0 || RANK_N % 8 != 0 )); then
+if [[ "$DEDUP_MODE" == server && "$USE_URMA" == 1 ]] && (( NPROC % 8 != 0 || RANK_N % 8 != 0 )); then
     echo "[ERROR] Server dedup requires complete eight-rank servers"
     exit 1
 fi
@@ -189,6 +194,25 @@ BUFFER_SCRIPT_CPYTHON="test_npu/buffer_test/test_buffer_cpython_api.py"
 if [ "${BUILD:-0}" = "1" ]; then
     log "Rebuilding _C extension (SOC_TYPE=$SOC_TYPE)"
     bash "$REPO_ROOT/npu_patch/scripts/build_base.sh" -soc_type "$SOC_TYPE" || { fail "build _C"; exit 1; }
+fi
+
+if [[ "$DEDUP_MODE" == server && "$USE_URMA" == 0 ]]; then
+    width=$(python -c 'from npu_patch import _C; print(_C.SERVER_RANKS_PER_DOMAIN)') || exit 1
+    if [[ "$NPROC" != "$width" ]]; then
+        echo "[ERROR] Single-host MTE server tests require NPROC=$width for this build"
+        exit 1
+    fi
+    # The generic MTE suite constructs rank Buffers. Run the explicit server cases.
+    out=$(mktemp -d "${TMPDIR:-/tmp}/moonep_mte_server.XXXXXXXX") || exit 1
+    log "MTE server results in $out"
+    run_cmd "MTE server dispatch and combine" \
+        torchrun --standalone --nproc-per-node="$NPROC" test_npu/mte/test_server_dedup.py \
+        --dedup-mode server --ip-port "tcp://127.0.0.1:${SHMEM_PORT:-29451}" --output-dir "$out"
+    run_cmd "MTE server combine lifetime" \
+        torchrun --standalone --nproc-per-node="$NPROC" -m pytest -s \
+        test_npu/buffer_test/test_buffer_combine.py -k 'test_combine_shard_lifetime and server and mte'
+    log "PASSED=$PASSED FAILED=$FAILED"
+    exit "$FAILED"
 fi
 
 # ---------------------------------------------------------------------------
