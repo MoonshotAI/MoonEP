@@ -20,9 +20,7 @@ a wrong canonical/duplicate decision or a missing forwarded route fails here eve
 without an expert-GEMM stage.
 
 URMA-specific adaptations (vs ``test_npu/mte/test_e2e.py``):
-  - Buffer is pinned to ``use_udma=True`` and the URMA env is set explicitly
-    (``ASCEND_MOONEP_{DISPATCH,COMBINE,PREFETCH,GRAD_REDUCE}_USE_UDMA=1``),
-    matching the URMA single-op tests under ``test_npu/urma/``; planning stays on MTE (by design).
+  - Buffer is constructed with ``use_udma=True``; Planning stays on MTE.
   - ``init_shmem(enable_udma=True, qp_count=2)``: the QP configuration for URMA
     dispatch/combine, following ``test_moonep_dispatch_udma_with_plan`` (active_qp_count=2) and
     ``test_moonep_combine_udma_with_plan`` (qp_count=2).
@@ -113,18 +111,6 @@ def server_dedup_skip_reason(R: int, K: int):
     except Exception as exc:  # probe failure must skip, not fail the rank run
         return f"server dedup capability probe failed: {exc!r}"
     return None
-
-
-def enable_urma_env():
-    """Enable the URMA operator env (planning stays on MTE, as the ctx_udma_flags design dictates).
-
-    During Buffer construction ``_create_context`` also sets the same env for
-    ``use_udma=True``; setting it explicitly here matches the style of the URMA
-    tests under ``test_npu/urma`` and ensures the launcher reads the URMA switches at kernel launch.
-    """
-    os.environ["ASCEND_MOONEP_USE_UDMA"] = "1"
-    for name in ("dispatch", "combine", "prefetch", "grad_reduce"):
-        os.environ[f"ASCEND_MOONEP_{name.upper()}_USE_UDMA"] = "1"
 
 
 def assert_urma_active(ctx):
@@ -364,7 +350,6 @@ def assert_raises_assertion(expected_substr, fn):
 ])
 def test_e2e_urma(S, H, K, E, Hp, ep_size, dedup_mode):
     """Full URMA operator-chain e2e: dispatch / prefetch / combine / reduce_grad."""
-    enable_urma_env()
     rank, R = setup()
     if ep_size is not None and R != ep_size:
         pytest.skip(f"this shape requires {ep_size} EP ranks, got {R}")
@@ -429,9 +414,8 @@ def test_e2e_urma(S, H, K, E, Hp, ep_size, dedup_mode):
         cu_sync_cpu = cu_sync.clone()
         assert isinstance(plan_sync, MoonEPCommPlan)
         plan_snapshot = plan_sync.clone()
-        # The combine execution plan exists only for the server domain: rank-level
-        # dedup keeps the frozen legacy combine kernel, which reads dst/dup_* and
-        # rejects a prepared plan (npu_patch.planning.prepare_combine_plan).
+        # The combine execution plan exists only for the server domain; rank
+        # Combine reads the rank-level dst/dup_* tables directly.
         if dedup_mode == "server":
             assert plan_snapshot.combine_execution_plan is not None
             assert plan_snapshot.combine_execution_plan is not plan_sync.combine_execution_plan
@@ -654,6 +638,48 @@ def test_e2e_urma(S, H, K, E, Hp, ep_size, dedup_mode):
         # release_owned does the unified teardown: finalize first (tears down the symmetric
         # mapping), then destroy the home/slot VMM chunks and projection VAs registered by the
         # constructors, and finally destroy Buffer and clear the descriptor registry (the order must not be reversed, to avoid a get_buffer_ptr failure on re-init).
+        release_owned(buffers=[buffer] if buffer is not None else [])
+
+
+@pytest.mark.parametrize("S,H,K", [
+    pytest.param(33, 1544, 65, id="unaligned-k65"),
+    pytest.param(17, 8192, 64, id="wide-k64"),
+])
+@pytest.mark.parametrize('num_sms', [16, 24, 32, 48, 64, None])
+def test_rank_multinode_roundtrip(S, H, K, num_sms):
+    if (int(os.environ.get("WORLD_SIZE", "1")) not in (8, 16, 32, 64) or
+            int(os.environ.get("LOCAL_WORLD_SIZE", "1")) != RANKS_PER_SERVER):
+        pytest.skip("requires complete eight-NPU nodes")
+    rank, R = setup()
+    epn = K
+    E = epn * R
+    buffer = None
+    try:
+        buffer = Buffer(S, H, K, E, R, use_udma=True, dedup_mode="rank", num_sms=num_sms)
+        ctx = buffer._require_ctx()
+        assert_urma_active(ctx)
+        assert 'combine_sync_buffer' not in ctx and 'combine_sync_buffer' not in ctx['vmm_chunks']
+        for op in ('dispatch', 'combine'):
+            assert ctx['kernels'][op].num_sms == (32 if num_sms is None else num_sms)
+        init_shmem(group=None, enable_udma=True, qp_count=URMA_QP_COUNT)
+        device = f"npu:{local_device_index()}"
+        generator = torch.Generator(device=device).manual_seed(81 + rank)
+        hidden = torch.randint(-1, 2, (S, H), device=device, generator=generator).to(torch.bfloat16)
+        weights = torch.rand(S, K, device=device, generator=generator)
+        token = torch.arange(S, device=device)[:, None]
+        route = torch.arange(K, device=device)[None, :]
+
+        owner = (token + rank + (route == K - 1) * (R // 2)) % R
+        topk = (owner * epn + route).to(torch.int32).contiguous()
+        tpe = torch.bincount(topk.flatten(), minlength=E).to(torch.int32)
+        recv_h, recv_w, _, plan = buffer.dispatch(hidden, weights, topk, tpe)
+        out_h, out_w, _ = buffer.combine(
+            plan=plan, hidden_nvsh=recv_h, route_weights_nvs=recv_w, inter_rank_sync=True,
+        )
+        torch.npu.synchronize()
+        torch.testing.assert_close(out_h, (hidden.float() * K).to(torch.bfloat16), rtol=0, atol=0)
+        torch.testing.assert_close(out_w, weights, rtol=0, atol=0)
+    finally:
         release_owned(buffers=[buffer] if buffer is not None else [])
 
 

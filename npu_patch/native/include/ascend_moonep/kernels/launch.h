@@ -29,13 +29,11 @@ ASCEND_MOONEP_EXPORT void moonep_combine_kernel_do(
     uint8_t* route_weights_sk_out,
     uint8_t* tiling_host, bool server_dedup = false);
 
-// Legacy rank-level dedup combine: gather scratch and bandwidth diagnostics are
-// split out of one rank-local workspace by the host op.
+// Rank GET uses local staging; only Server PUT has a signal generation.
 ASCEND_MOONEP_EXPORT void moonep_udma_combine_kernel_do(
-    void* stream, uint8_t* hidden, uint8_t* weights, uint8_t* sync_buffer,
+    void* stream, uint8_t* hidden, uint8_t* weights,
     uint8_t* dst, uint8_t* groups, uint8_t* dups, uint8_t* counts,
-    uint8_t* out, uint8_t* outw, uint8_t* workspace, uint8_t* bandwidth_scratch,
-    uint8_t* tiling, uint64_t magic);
+    uint8_t* out, uint8_t* outw, uint8_t* workspace, uint8_t* tiling);
 
 // Server-level dedup combine: consumes the execution plan produced by
 // planning_server_dedup_kernel_do.

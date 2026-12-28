@@ -18,7 +18,8 @@ int64_t PlanningLocalWorkspaceElements(
     int64_t num_experts,
     int64_t world_size,
     int64_t core_num,
-    bool server_dedup = false);
+    bool server_dedup = false,
+    bool use_udma = false);
 
 torch::Tensor Planning(
     torch::Tensor topk_idx,

@@ -224,9 +224,8 @@ def prepare_combine_plan(ctx, plan, *, storage=None, fused_timing=None):
     Also available for callers which construct dst/dup_* manually. All ranks
     must call after routing changes; this reads metadata only, not hidden/weights.
     """
-    from .launchers import _env_use_udma
-    use_udma = ctx['_combine_use_udma'] if '_combine_use_udma' in ctx else _env_use_udma('combine')
-    if not use_udma:
+    from .launchers import _resolve_use_udma
+    if not _resolve_use_udma('combine', ctx.get('_combine_use_udma')):
         raise ValueError('execution plans require UDMA combine')
     if plan.dedup_mode != "server":
         raise ValueError(

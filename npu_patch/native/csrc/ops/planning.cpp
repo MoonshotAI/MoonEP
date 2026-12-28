@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <numeric>
 
 #include "ascend_moonep/kernels/types.h"
 #include "ascend_moonep/kernels/arch_config.h"
@@ -53,6 +54,9 @@ struct PlanningWorkspaceLayout {
     WorkspaceSlice dup_workspace;
     WorkspaceSlice dup_key_workspace;
     int64_t total_elems;
+    bool rank_urma;
+    uint32_t source_dup_tokens_per_tile;
+    uint32_t owner_reduce_tile_elems;
 };
 
 int64_t AlignUp(int64_t value, int64_t alignment) {
@@ -125,11 +129,33 @@ int64_t SourceDupPackChunkGroups(int64_t world_size, int64_t num_topk) {
     return kSourceDupPackXLargeChunkGroups;
 }
 
+int64_t SourceDupMaxTileGroups(
+    int64_t world_size, int64_t num_topk, int64_t tokens_per_tile, bool rank_urma) {
+    if (rank_urma) {
+        // Match InitSourceDupUbLayout<true>: groups pair routes within a token
+        // only, and a token contributes at most one group per destination.
+        return tokens_per_tile * std::min(num_topk / 2, world_size);
+    }
+    return tokens_per_tile * num_topk / 2;
+}
+
+int64_t SourceDupMaxTokensPerCore(
+    int64_t num_tokens, int64_t num_topk, int64_t core_num, bool rank_urma) {
+    if (rank_urma) {
+        // Match MakeRankSourceDupPartition. Its logical token blocks share
+        // neither a partially written dst data block nor a GM tile slot.
+        const int64_t unit = kAlignElems / std::gcd(kAlignElems, num_topk);
+        const int64_t units = (num_tokens + unit - 1) / unit;
+        return std::min(num_tokens, ((units + core_num - 1) / core_num) * unit);
+    }
+    return (num_tokens + core_num - 1) / core_num;
+}
+
 int64_t SourceDupUbBytes(
     int64_t world_size,
     int64_t num_topk,
     int64_t tokens_per_tile,
-    bool server_dedup) {
+    bool server_dedup, bool rank_urma) {
     const int64_t route_tile_elems = CheckedMul(tokens_per_tile, num_topk, "route tile");
     const int64_t staging_elems = std::max(route_tile_elems + world_size * 7, world_size * 2);
     const int64_t prefix_bytes =
@@ -137,9 +163,11 @@ int64_t SourceDupUbBytes(
         AlignUp(staging_elems * kInt32Bytes, kUbAlignBytes) +
         AlignUp(world_size * 2 * kInt32Bytes, kUbAlignBytes);
 
-    const int64_t max_group_count = route_tile_elems / 2;
+    const int64_t max_group_count =
+        SourceDupMaxTileGroups(world_size, num_topk, tokens_per_tile, rank_urma);
     const int64_t group_send_elems = std::max(max_group_count * 3 + world_size * 7, world_size * 2);
-    const int64_t raw_group_tile_elems = std::max(max_group_count * 4, group_send_elems);
+    const int64_t raw_group_tile_elems = rank_urma
+        ? group_send_elems : std::max(max_group_count * 4, group_send_elems);
     const int64_t raw_loff_tile_elems = route_tile_elems + world_size * 7;
     const int64_t pack_chunk_groups =
         SourceDupPackChunkGroups(world_size, num_topk);
@@ -175,7 +203,7 @@ uint32_t SelectSourceDupTokensPerTile(
     int64_t world_size,
     int64_t num_topk,
     uint64_t ub_size,
-    bool server_dedup) {
+    bool server_dedup, bool rank_urma) {
     int64_t preferred_tokens = std::max(kSourceDupPreferredTokens, kDupSrcTileElems / num_topk);
     preferred_tokens = std::min(preferred_tokens, kSourceDupSimtMaxThreads);
     if (preferred_tokens >= kSourceDupThreadAlign) {
@@ -184,14 +212,14 @@ uint32_t SelectSourceDupTokensPerTile(
     for (int64_t tokens = preferred_tokens;
          tokens >= kSourceDupThreadAlign;
          tokens -= kSourceDupThreadAlign) {
-        if (SourceDupUbBytes(world_size, num_topk, tokens, server_dedup) <= static_cast<int64_t>(ub_size)) {
+        if (SourceDupUbBytes(world_size, num_topk, tokens, server_dedup, rank_urma) <= static_cast<int64_t>(ub_size)) {
             return static_cast<uint32_t>(tokens);
         }
     }
     for (int64_t tokens = std::min(preferred_tokens, kSourceDupThreadAlign - 1);
          tokens > 0;
          --tokens) {
-        if (SourceDupUbBytes(world_size, num_topk, tokens, server_dedup) <= static_cast<int64_t>(ub_size)) {
+        if (SourceDupUbBytes(world_size, num_topk, tokens, server_dedup, rank_urma) <= static_cast<int64_t>(ub_size)) {
             return static_cast<uint32_t>(tokens);
         }
     }
@@ -210,7 +238,13 @@ PlanningWorkspaceLayout MakePlanningWorkspaceLayout(
     int64_t num_experts,
     int64_t world_size,
     int64_t core_num,
-    bool server_dedup) {
+    bool server_dedup, bool use_udma) {
+#if defined(ASCEND_MOONEP_ARCH_A5) && defined(ASCEND_MOONEP_UDMA)
+    const bool rank_urma = !server_dedup && use_udma;
+#else
+    (void)use_udma;
+    constexpr bool rank_urma = false;
+#endif
 #if defined(ASCEND_MOONEP_ARCH_A3)
     if (server_dedup) {
         TORCH_CHECK(num_experts > 0 && num_experts <= 1024, "A3 server planning requires 0<E<=1024");
@@ -298,14 +332,15 @@ PlanningWorkspaceLayout MakePlanningWorkspaceLayout(
         alloc_migration_ub_bytes,
         " bytes, capacity is ",
         kPlanningUbSizeBytes);
-    (void)SelectOwnerReduceTileElems(
+    const auto owner_reduce_tile_elems = SelectOwnerReduceTileElems(
         world_size,
         epn,
         core_num,
         static_cast<int64_t>(kPlanningUbSizeBytes));
     const int64_t source_dup_tokens_per_tile =
-        SelectSourceDupTokensPerTile(world_size, num_topk, kPlanningUbSizeBytes, server_dedup);
-    const int64_t max_tokens_per_core = (num_tokens + core_num - 1) / core_num;
+        SelectSourceDupTokensPerTile(world_size, num_topk, kPlanningUbSizeBytes, server_dedup, rank_urma);
+    const int64_t max_tokens_per_core =
+        SourceDupMaxTokensPerCore(num_tokens, num_topk, core_num, rank_urma);
     const int64_t max_tiles_per_core =
         (max_tokens_per_core + source_dup_tokens_per_tile - 1) /
         source_dup_tokens_per_tile;
@@ -322,8 +357,9 @@ PlanningWorkspaceLayout MakePlanningWorkspaceLayout(
     const int64_t payload_workspace_elems =
         payload_prefix_elems + core_num * (group_workspace_stride + loff_workspace_stride);
     const int64_t route_tile_elems = source_dup_tokens_per_tile * num_topk;
-    const int64_t prebuilt_group_stride =
-        AlignUp((route_tile_elems / 2) * 3 + world_size * 7, kAlignElems);
+    const int64_t max_tile_groups = SourceDupMaxTileGroups(
+        world_size, num_topk, source_dup_tokens_per_tile, rank_urma);
+    const int64_t prebuilt_group_stride = AlignUp(max_tile_groups * 3 + world_size * 7, kAlignElems);
     const int64_t prebuilt_loff_stride =
         AlignUp(route_tile_elems + world_size * 7, kAlignElems);
     const int64_t prebuilt_group_off = AlignUp(payload_workspace_elems, kAlignElems);
@@ -346,6 +382,9 @@ PlanningWorkspaceLayout MakePlanningWorkspaceLayout(
 #endif
 
     PlanningWorkspaceLayout layout{};
+    layout.rank_urma = rank_urma;
+    layout.source_dup_tokens_per_tile = static_cast<uint32_t>(source_dup_tokens_per_tile);
+    layout.owner_reduce_tile_elems = static_cast<uint32_t>(owner_reduce_tile_elems);
     int64_t cursor = 0;
     auto add = [&](WorkspaceSlice& slice, int64_t size) {
         cursor = AlignUp(cursor, kAlignElems);
@@ -459,9 +498,9 @@ int64_t PlanningLocalWorkspaceElements(
     int64_t num_experts,
     int64_t world_size,
     int64_t core_num,
-    bool server_dedup) {
+    bool server_dedup, bool use_udma) {
     return MakePlanningWorkspaceLayout(
-        num_tokens, num_topk, num_experts, world_size, core_num, server_dedup).total_elems;
+        num_tokens, num_topk, num_experts, world_size, core_num, server_dedup, use_udma).total_elems;
 }
 
 torch::Tensor Planning(
@@ -484,7 +523,6 @@ torch::Tensor Planning(
     int64_t rank,
     int64_t world_size,
     bool server_dedup, bool use_udma, torch::Tensor combine_workspace, int64_t hidden_size) {
-    (void)use_udma;
     CheckNpuInt32(topk_idx, "topk_idx");
     CheckNpuInt32(dst, "dst");
     CheckNpuInt32(cu_seqlens, "cu_seqlens");
@@ -567,7 +605,7 @@ torch::Tensor Planning(
     }
 #endif
     const auto layout = MakePlanningWorkspaceLayout(
-        num_tokens, num_topk, num_experts, world_size, core_num, server_dedup);
+        num_tokens, num_topk, num_experts, world_size, core_num, server_dedup, use_udma);
     TORCH_CHECK(local_workspace.numel() >= layout.total_elems,
                 "planning local workspace is too small: need ",
                 layout.total_elems, " int32 elements, got ", local_workspace.numel());
@@ -589,15 +627,10 @@ torch::Tensor Planning(
     tiling.symmetric_tpe_offset = 0;
     tiling.symmetric_dup_rank_counts_offset =
         static_cast<uint32_t>(AlignUp(num_experts, kAlignElems));
-    tiling.source_dup_tokens_per_tile =
-        SelectSourceDupTokensPerTile(world_size, num_topk, kPlanningUbSizeBytes, server_dedup);
-    tiling.owner_reduce_tile_elems = static_cast<uint32_t>(
-        SelectOwnerReduceTileElems(
-            world_size,
-            num_experts / world_size,
-            core_num,
-            static_cast<int64_t>(kPlanningUbSizeBytes)));
+    tiling.source_dup_tokens_per_tile = layout.source_dup_tokens_per_tile;
+    tiling.owner_reduce_tile_elems = layout.owner_reduce_tile_elems;
     tiling.server_dedup = server_dedup ? 1U : 0U;
+    tiling.rank_urma = layout.rank_urma;
     torch::Tensor combine_plan;
     TORCH_CHECK(server_dedup || !combine_workspace.defined(),
                 "the legacy rank-level planner does not produce a combine "

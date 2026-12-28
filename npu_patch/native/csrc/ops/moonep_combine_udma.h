@@ -25,13 +25,12 @@ void MoonEPUdmaCombine(
     torch::Tensor local_workspace,
     c10::optional<torch::Tensor> execution_plan = c10::nullopt);
 
-// Legacy rank-level dedup combine. `workspace` is one rank-local byte tensor
-// that holds the gathered payload plus its bandwidth-scratch tail; the host op
-// splits it, so the Buffer's symmetric PUT workspace is not used.
+int64_t RankUrmaCombineWorkspaceBytes(int64_t S, int64_t H, int64_t K, int64_t R);
+
+// Rank Combine uses local staging, not the symmetric server PUT workspace.
 void MoonEPUdmaCombineLegacy(
     torch::Tensor hidden_nvsh,
     c10::optional<torch::Tensor> route_weights_nvs,
-    torch::Tensor sync_buffer,
     torch::Tensor dst,
     torch::Tensor dup_groups,
     torch::Tensor dup_loffs,
@@ -43,6 +42,7 @@ void MoonEPUdmaCombineLegacy(
     int64_t K,
     int64_t R,
     int64_t rank,
-    torch::Tensor workspace);
+    torch::Tensor workspace,
+    int64_t num_sms = 32);
 
 }  // namespace ascend_moonep::ops

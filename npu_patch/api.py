@@ -55,7 +55,6 @@ from .buffer_bindings import (
 
 logger = logging.getLogger(__name__)
 
-_COMBINE_SYNC_BYTES_PER_RANK = 16 * 2 * 512
 _SERVER_COMBINE_SYNC_BYTES_PER_RANK = 16 * 6 * 512
 _SERVER_COMBINE_LOCAL_SYNC_BYTES = 16 * 4 * 512
 
@@ -118,7 +117,7 @@ def _validate_dedup_config(
 
     The dedup domain is fixed once, at Buffer construction. Rank-level dedup is
     the default and reproduces the local code path; server-level dedup groups
-    ``ranks_per_server`` consecutive ranks (A5: 8, A3 MTE server dedup: 16) into one
+    ``ranks_per_server`` consecutive ranks (A5: 8, A3: 16 by default) into one
     domain. Per-op UDMA requirements are intentionally *not* checked here: a
     server plan can be used by Combine-only workloads (``use_udma=False`` with
     ``combine_use_udma=True``), and dispatch/combine validate their own engine
@@ -192,19 +191,13 @@ def _log_context_buffer_size(ctx: dict) -> None:
     meta_vars_bytes = sum(tensor_nbytes(ctx[name]) for name in (
         'weights_buf',
         'barrier_buf',
-        'combine_sync_buffer',
         'dispatch_sync_buffer',
     ))
+    if 'combine_sync_buffer' in ctx:
+        meta_vars_bytes += tensor_nbytes(ctx['combine_sync_buffer'])
     local_temp_bytes = tensor_nbytes(ctx['planning_workspace'])
     op_workspace_bytes = sum(op._ws_bytes for op in ctx['kernels'].values())
-    combine_udma_payload_bytes = (
-        int(ctx['NvS']) * int(ctx['H']) * torch.bfloat16.itemsize
-        + int(ctx['R']) * int(ctx['NvS']) * torch.float32.itemsize
-    )
-    combine_udma_local_workspace_bytes = (
-        (combine_udma_payload_bytes + 63) // 64 * 64
-        + 32 * 64
-    )
+    combine_udma_local_workspace_bytes = ctx['_rank_combine_workspace_bytes']
 
     log_lines = [
         "MoonEP-Ascend comm buffer sizes (per rank):",
@@ -253,8 +246,8 @@ def _create_context(
     """
     if num_sms is None:
         num_sms = 32
-    assert isinstance(num_sms, int) and num_sms > 0, \
-        f"num_sms must be a positive int, got {num_sms}"
+    if type(num_sms) is not int or num_sms <= 0:
+        raise ValueError(f"num_sms must be a positive int, got {num_sms}")
     R = num_ep_ranks
     uses_process_group = rank is None
     if uses_process_group:
@@ -286,10 +279,11 @@ def _create_context(
         requested_udma.update({name: bool(value) for name, value in udma_flags.items()})
     effective_udma = {name: bool(udma_supported and ctx_udma_flags[name] and requested_udma[name])
                       for name in ctx_udma_flags}
+    route_udma = effective_udma['dispatch'] or effective_udma['combine']
     epn = E // R
     if B is None:
         B = epn
-    if server_dedup and not (effective_udma['dispatch'] or effective_udma['combine']):
+    if server_dedup and not route_udma:
         # Shared MTE buffer bounds, checked before any symmetric allocation.
         if any(isinstance(x, bool) or not isinstance(x, int) or x <= 0
                for x in (S, H, K, E, R, num_sms, B)):
@@ -301,12 +295,22 @@ def _create_context(
             raise ValueError("MTE server indices exceed signed int32")
         if H % 16 or H > 7168 or K not in (8, 16):
             raise ValueError("MTE server requires H aligned to 16 and <= 7168, K=8/16")
-    if any(effective_udma.values()):
-        warnings.warn(f'MoonEP URMA enabled; using num_sms=32 (requested {num_sms})',
-                      RuntimeWarning, stacklevel=3)
-        num_sms = 32
+    # Only the server URMA schedule fixes the Buffer budget at 32.
+    if server_dedup and route_udma:
+        if num_sms != 32:
+            warnings.warn(f'MoonEP server URMA enabled; using num_sms=32 (requested {num_sms})',
+                          RuntimeWarning, stacklevel=3)
+            num_sms = 32
+    elif route_udma:
+        # Keep this in sync with RankUrmaGroupWidth in the native scheduler:
+        # R<=16 uses one lane per rank; larger worlds use 16-lane waves when
+        # divisible by 16 and otherwise the 8-rank server group width.
+        rank_urma_width = R if R <= 16 else (16 if R % 16 == 0 else 8)
+        required_sms = max(8, rank_urma_width)
+        if not required_sms <= num_sms <= 64:
+            raise ValueError(
+                f'Rank URMA requires num_sms in [{required_sms}, 64] for R={R}')
     elif not 8 <= num_sms <= 56:
-        # Keep the MTE range in sync with MakePlanningWorkspaceLayout.
         bounded = min(max(num_sms, 8), 56)
         warnings.warn(f'MoonEP MTE planning supports num_sms in [8, 56]; '
                       f'using num_sms={bounded} (requested {num_sms})',
@@ -331,10 +335,20 @@ def _create_context(
         "planning requires 0 < S*K < int32_max: "
         f"S={S}, K={K}, S*K={N}, int32_max={int32_max}"
     )
-    barrier_mode = _extend_context(num_sms, barrier_mode=barrier_mode)
+    rank_dispatch = effective_udma['dispatch'] and not server_dedup
+    mte_sms = min(num_sms, 56)
+    planning_sms = min(num_sms, 32) if rank_dispatch else mte_sms
+    barrier_mode = _extend_context(planning_sms, barrier_mode=barrier_mode)
+    # Only rank planning has a transport-specific workspace layout.
+    planning_kwargs = {'server_dedup': server_dedup}
+    if not server_dedup:
+        planning_kwargs['use_udma'] = rank_dispatch
     planning_local_elems, planning_symmetric_bytes = planning_workspace_sizes(
-        S, K, E, NvS, R, num_sms, server_dedup=server_dedup
+        S, K, E, NvS, R, planning_sms, **planning_kwargs
     )
+    rank_combine_bytes = 0
+    if effective_udma['combine'] and not server_dedup:
+        rank_combine_bytes = _C._rank_combine_workspace_bytes(S, H, K, R)
     # ================================================================
     # Allocate communication chunks as CANN VMM physical chunks (collective).
     # Buffer-backed path only: Buffers are constructed while shmem is still
@@ -355,26 +369,26 @@ def _create_context(
         'barrier_buf': barrier_buf._vmm_allocation,
     }
 
-    # Combine owns a separate grant/done cacheline pool.  Keeping this distinct
-    # from dispatch prevents the two protocols from sharing flag generations or
-    # becoming coupled through their unrelated layouts.
-    # Keep full server sync regions for standalone A5 launchers.
+    # Rank GET has no signal pool. Keep the server pool for standalone A5 launchers.
     server_sync = server_dedup and _C.UDMA_AVAILABLE
-    combine_sync_bytes = R * _COMBINE_SYNC_BYTES_PER_RANK
+    shmem_chunks = [hidden_buf, weights_buf, barrier_buf]
     if server_sync:
         combine_sync_bytes = R * _SERVER_COMBINE_SYNC_BYTES_PER_RANK + _SERVER_COMBINE_LOCAL_SYNC_BYTES
-    combine_sync_buffer, _, _ = create_vmm_physical([combine_sync_bytes], torch.uint8, device)
-    combine_sync_buffer.zero_()
-    vmm_chunks['combine_sync_buffer'] = combine_sync_buffer._vmm_allocation
+        combine_sync_buffer, _, _ = create_vmm_physical([combine_sync_bytes], torch.uint8, device)
+        combine_sync_buffer.zero_()
+        vmm_chunks['combine_sync_buffer'] = combine_sync_buffer._vmm_allocation
+        shmem_chunks.append(combine_sync_buffer)
 
     dispatch_sync_buffer, _, _ = create_vmm_physical(
         [dispatch_sync_buffer_nbytes(R, server_dedup=server_sync)], torch.uint8, device)
     dispatch_sync_buffer.zero_()
     vmm_chunks['dispatch_sync_buffer'] = dispatch_sync_buffer._vmm_allocation
+    shmem_chunks.append(dispatch_sync_buffer)
     if server_dedup and effective_udma['combine']:
         combine_workspace, _, _ = create_vmm_physical(
             [combine_put_workspace_bytes(NvS, H, R, K)], torch.uint8, device)
         vmm_chunks['combine_workspace'] = combine_workspace._vmm_allocation
+        shmem_chunks.append(combine_workspace)
     else:
         combine_workspace = None
     # Zero this rank's barrier words (writes through to the VMM source VA).
@@ -389,9 +403,9 @@ def _create_context(
     # ================================================================
     ws = _op_ws_bytes_from_env()
     kernels = {
-        'planning': PlanningOp(ws_bytes=planning_symmetric_bytes, num_sms=num_sms),
-        'dispatch': DispatchOp(ws_bytes=ws, num_sms=num_sms),
-        'combine': CombineOp(ws_bytes=ws, num_sms=num_sms),
+        'planning': PlanningOp(ws_bytes=planning_symmetric_bytes, num_sms=planning_sms),
+        'dispatch': DispatchOp(ws_bytes=ws, num_sms=num_sms if effective_udma['dispatch'] else mte_sms),
+        'combine': CombineOp(ws_bytes=ws, num_sms=num_sms if effective_udma['combine'] else mte_sms),
         'prefetch': PrefetchOp(ws_bytes=0, num_sms=num_sms),
         'grad_reduce': GradReduceOp(ws_bytes=0, num_sms=num_sms),
     }
@@ -414,6 +428,7 @@ def _create_context(
         '_udma_supported': udma_supported,
         '_udma_ctx_flags': ctx_udma_flags,
         '_udma_user_flags': requested_udma,
+        '_rank_combine_workspace_bytes': rank_combine_bytes,
         '_planning_use_udma': effective_udma['planning'],
         '_dispatch_use_udma': effective_udma['dispatch'],
         '_combine_use_udma': effective_udma['combine'],
@@ -424,16 +439,9 @@ def _create_context(
         'hidden_buf': hidden_buf,
         'weights_buf': weights_buf,
         'barrier_buf': barrier_buf,
-        'combine_sync_buffer': combine_sync_buffer,
         'combine_workspace': combine_workspace,
         'dispatch_sync_buffer': dispatch_sync_buffer,
-        'shmem_chunks': [
-            hidden_buf,
-            weights_buf,
-            barrier_buf,
-            combine_sync_buffer,
-            dispatch_sync_buffer,
-        ] + ([combine_workspace] if combine_workspace is not None else []),
+        'shmem_chunks': shmem_chunks,
         # CANN VMM allocations (source_va + mem_handle + shareable_va):
         # collected by the framework for buffer-backed shmem init
         # (ShmemRuntime.init_with_buffer); Buffer.destroy reverses the VMM ops.
@@ -465,6 +473,8 @@ def _create_context(
             )
         ),
     }
+    if server_sync:
+        ctx['combine_sync_buffer'] = combine_sync_buffer
     _log_context_buffer_size(ctx)
     publish_dedup_env(dedup_mode)
     return ctx
@@ -585,7 +595,7 @@ class Buffer:
             device=int(self._ctx['device']),
             priority=self.comm_stream_priority,
         )
-        _C._set_world_barrier_policy(self._ctx['barrier_mode'], self._ctx['num_sms'])
+        _C._set_world_barrier_policy(self._ctx['barrier_mode'], self._ctx['kernels']['planning'].num_sms)
 
     @property
     def dedup_mode(self) -> str:
@@ -641,17 +651,12 @@ class Buffer:
                 "(ShmemRuntime.init_with_buffer) before dispatch/combine/"
                 "prefetch/reduce_grad; construct all Buffers first, then call "
                 "ShmemRuntime.init_with_buffer")
-        for name in (
-            'hidden_buf',
-            'weights_buf',
-            'barrier_buf',
-            'combine_sync_buffer',
-            'dispatch_sync_buffer',
-            'combine_workspace',
-        ):
-            allocation = ctx['vmm_chunks'].get(name)
-            if allocation is None:
-                continue
+        if ctx['_dispatch_use_udma'] or ctx['_combine_use_udma']:
+            rank, world, qps = ShmemRuntime._active_config
+            allowed = (2,) if ctx['dedup_mode'] == 'server' else (1, 2, 3, 6)
+            if (rank, world) != (ctx['rank'], ctx['R']) or qps not in allowed:
+                raise ValueError('Buffer topology or QP count does not match the URMA runtime')
+        for name, allocation in ctx['vmm_chunks'].items():
             sym = map_to_sym_ptr(allocation.source_va, name)
             src = ctx[name]
             ctx[name] = create_sym_tensor_from_ptr(
@@ -704,17 +709,8 @@ class Buffer:
         # Buffer does not shmem_finalize itself).
         for op in ctx['kernels'].values():
             op.destroy()
-        for name in (
-            'hidden_buf',
-            'weights_buf',
-            'barrier_buf',
-            'combine_sync_buffer',
-            'dispatch_sync_buffer',
-            'combine_workspace',
-        ):
-            allocation = ctx['vmm_chunks'].get(name)
-            if allocation is not None:
-                allocation.destroy()
+        for allocation in ctx['vmm_chunks'].values():
+            allocation.destroy()
         if uses_process_group:
             dist.barrier(group=group)
 
@@ -896,8 +892,7 @@ class Buffer:
         if slots != int(ctx['E']) // ranks:
             raise ValueError('gradient reduction requires one gradient slot per local expert')
         if ctx.get('_grad_reduce_use_udma', False) and ctx.get('_grad_reduce_target_workspace') is None:
-            blocks = min(int(ctx['num_sms']), 64)
-            elements = 512 * 1024 * max(2 * blocks, ranks * slots)
+            elements = _C._grad_reduce_workspace_elements(ctx['num_sms'])
             ctx['_grad_reduce_target_workspace'] = torch.empty(
                 elements, dtype=torch.float32, device=comm_buffer.device)
 

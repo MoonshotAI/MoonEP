@@ -57,21 +57,21 @@ def required_shmem_bytes(args) -> int:
     E = num_experts(args)
     align8 = lambda value: align_up(value, 8)
     dup_rank_counts_off = align8(E)
-    dup_groups_off = dup_rank_counts_off + 2 * args.R * 8
+    dup_groups_off = dup_rank_counts_off + 2 * args.R * 8 + align8(args.R)
     dup_loffs_off = dup_groups_off + align8(N * 3)
-    planning_workspace_bytes = (dup_loffs_off + align8(N)) * 4
-    # dispatch_sync_buffer: token control area + four rounds of local sync area for the 16 token AIVs.
-    dispatch_sync_buffer_bytes = args.R * 16 * 6 * 512 + 16 * 4 * 512
-    # combine_sync_buffer: independent combine grant/done cacheline pool
-    # [R * kCombineMaxGroupWidth(16) * 2 signal slots * 512].
-    combine_sync_buffer_bytes = args.R * 16 * 2 * 512
+    server = args.dedup_mode == 'server'
+    planning_workspace_bytes = (dup_loffs_off + align8(8 * N if server else N)) * 4
+    dispatch_sync_buffer_bytes = args.R * 16 * 6 * 512
+    if server:
+        dispatch_sync_buffer_bytes += 16 * 4 * 512 + (args.R + 16) * 256 * 1024 + 1024
+    server_sync = args.R * 16 * 6 * 512 + 16 * 4 * 512 if server else 0
     return (
         N * args.H * 2
         + N * 4
         + 3 * 4
         + planning_workspace_bytes
         + dispatch_sync_buffer_bytes
-        + combine_sync_buffer_bytes
+        + server_sync
         + 2 * OP_WORKSPACE_BYTES
     )
 
@@ -573,6 +573,7 @@ def run_rank(local_rank: int, args) -> None:
             topk_all = make_planning_topk(args)
             reference = planning_reference(
                 topk_all, E, B, num_output_slots(args), rank, dedup_mode=args.dedup_mode,
+                stripe_rank_placement=ctx['_dispatch_use_udma'],
             )
             expected = expected_from_raw_dst(reference.raw_dst, rank, args)
             plan, cu_seqlens = allocate_planning_outputs(ctx)

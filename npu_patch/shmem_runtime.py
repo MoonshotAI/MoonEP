@@ -199,6 +199,7 @@ class ShmemRuntime:
     _initialized = False
     _poisoned = False
     _runtime_library_record = None
+    _active_config = None
 
     @staticmethod
     def compute_mem_size(
@@ -327,6 +328,7 @@ class ShmemRuntime:
                                  else ACLSHMEM_DATA_OP_MTE),
             device_id=int(torch.npu.current_device()),
             enable_udma=enable_udma, qp_count=qp_count)
+        cls._active_config = (rank, world_size, qp_count if enable_udma else 0)
         cls._initialized = True
 
     @classmethod
@@ -400,6 +402,7 @@ class ShmemRuntime:
                                  else ACLSHMEM_DATA_OP_MTE),
             device_id=int(torch.npu.current_device()),
             enable_udma=enable_udma, qp_count=qp_count)
+        cls._active_config = (rank, world_size, qp_count if enable_udma else 0)
         cls._initialized = True
 
     @classmethod
@@ -423,6 +426,7 @@ class ShmemRuntime:
             # core.finalize()
             cls._initialized = False
             cls._poisoned = False
+            cls._active_config = None
             return rc
         return 0
 

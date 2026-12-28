@@ -20,7 +20,7 @@ import torch.distributed as dist
 import torch_npu
 
 from kernel_test_utils import finalize_shmem_and_release, init_shmem
-from npu_patch import Buffer, ShmemRuntime
+from npu_patch import Buffer, ShmemRuntime, _C
 from npu_patch._device import local_device_index
 from npu_patch.buffer_c import (
     create_vmm_physical,
@@ -41,18 +41,6 @@ from test_buffer_grad_reduce import (
 
 
 import os
-
-# Documented canonical UDMA scratch contract: 512*1024*max(2*min(blocks,64),R*B)
-# FP32 elements per rank. It is already scratch, so the plan-size stress case
-# (R*B = 16384..65536) would need 32..128 GiB and cannot be honoured on a 64 GiB
-# die next to the case's own tensors; that case stays MTE-covered.
-_UDMA_SCRATCH_LIMIT_BYTES = 16 * 1024 ** 3
-
-
-def _udma_scratch_elements(blocks, R, B):
-    """Setup-owned local FP32 scratch the canonical UDMA entry validates."""
-    return 512 * 1024 * max(2 * min(blocks, 64), R * B)
-
 
 @pytest.fixture(scope="module")
 def dist_env():
@@ -106,13 +94,6 @@ def run_case(rank, local_rank, R, case, use_udma):
     blocks = case["num_sms"]
     seed = case.get("seed", 0)
 
-    scratch_elements = _udma_scratch_elements(blocks, R, B)
-    if use_udma and scratch_elements * 4 > _UDMA_SCRATCH_LIMIT_BYTES:
-        pytest.skip(
-            f"{case['name']}: canonical UDMA scratch would need "
-            f"{scratch_elements * 4 >> 30} GiB per rank "
-            f"(contract 512*1024*max(2*min(blocks,64),R*B))")
-
     plan = PLAN_BUILDERS[case.get("plan", "ring")](R, B, epn, dev, seed)
     grads_fn, slot_fn = _make_data_fns(
         case.get("data", "affine"), rank, epn, B, H, Hp, dev, seed)
@@ -142,7 +123,7 @@ def run_case(rank, local_rank, R, case, use_udma):
         reduce_buffers = sym_tensor(reduce_buffers_src)
         if use_udma:
             udma_workspace = torch.empty(
-                scratch_elements, dtype=torch.float32, device=dev)
+                _C._grad_reduce_workspace_elements(blocks), dtype=torch.float32, device=dev)
 
         reduce_buffers.zero_()
         target_table.copy_(grads_fn())

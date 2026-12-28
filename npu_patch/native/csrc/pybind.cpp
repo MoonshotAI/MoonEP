@@ -2,8 +2,10 @@
 
 #include "acl_shared_buffer.h"
 #include "ascend_moonep/kernels/arch_config.h"
+#include "csrc/ops/grad_reduce.h"
 #include "barrier.h"
 #include "launcher.h"
+#include "csrc/ops/moonep_combine_udma.h"
 #include "shmem.h"
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -17,7 +19,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.attr("UDMA_AVAILABLE") = py::bool_(ascend_moonep::kUdmaAvailable);
     m.attr("MTE_SERVER_DEDUP") = py::bool_(ascend_moonep::kMteServerAvailable);
     m.attr("SERVER_RANKS_PER_DOMAIN") = py::int_(ascend_moonep::kServerRanksPerDomain);
+    m.def("_rank_combine_workspace_bytes", &ascend_moonep::ops::RankUrmaCombineWorkspaceBytes);
     using py::arg;
+    m.def("_grad_reduce_workspace_elements", [](py::handle num_sms) {
+        if (!PyLong_CheckExact(num_sms.ptr())) throw py::type_error("num_sms must be an integer");
+        const auto elements = ascend_moonep::ops::GradReduceWorkspaceElements(num_sms.cast<int64_t>());
+        if (!elements) throw py::value_error("num_sms must be in 1..64");
+        return elements;
+    }, arg("num_sms"), "Number of FP32 elements required for local URMA grad_reduce scratch.");
     m.def("_set_world_barrier_policy", &ascend_moonep::SetWorldBarrierPolicy,
           arg("mode"), arg("num_sms"), arg("validate_only") = false);
     m.def("launch_device_barrier_bench", &LaunchDeviceBarrierBench,

@@ -30,7 +30,7 @@ import torch.distributed as dist
 import torch_npu
 
 from kernel_test_utils import init_shmem
-from npu_patch import ShmemRuntime
+from npu_patch import ShmemRuntime, _C
 from npu_patch._device import local_device_index
 from npu_patch.buffer_c import create_vmm_physical, reset_symmetric_descriptors, sym_tensor
 from npu_patch.launchers import launch_grad_reduce_targets
@@ -40,6 +40,7 @@ from npu_patch.ops import GradReduceOp
 from test_grad_reduce_udma import (
     CASES,
     PLAN_BUILDERS,
+    _check_ordered,
     _make_data_fns,
     _verify_reduce,
     dist_env,
@@ -47,11 +48,6 @@ from test_grad_reduce_udma import (
 
 _USE_UDMA_ENV = "ASCEND_MOONEP_USE_UDMA"
 _GRAD_REDUCE_UDMA_ENV = "ASCEND_MOONEP_GRAD_REDUCE_USE_UDMA"
-# Documented canonical UDMA scratch contract: 512*1024*max(2*min(blocks,64),R*B)
-# FP32 elements per rank. It is already scratch, so the plan-size stress case
-# (R*B = 16384..65536) would need 32..128 GiB and cannot be honoured on a 64 GiB
-# die next to the case's own tensors; that case stays MTE-covered.
-_UDMA_SCRATCH_LIMIT_BYTES = 16 * 1024 ** 3
 
 _KEEPALIVE = []
 
@@ -66,9 +62,16 @@ def _configure_udma_env(use_udma):
         os.environ.pop(_GRAD_REDUCE_UDMA_ENV, None)
 
 
-def _udma_scratch_elements(blocks, R, B):
-    """Setup-owned local FP32 scratch the canonical UDMA entry validates."""
-    return 512 * 1024 * max(2 * min(blocks, 64), R * B)
+def test_grad_reduce_workspace_budget():
+    for blocks in range(1, 65):
+        elements = _C._grad_reduce_workspace_elements(blocks)
+        assert elements * 4 == min(4 * blocks, 128) * 1024**2
+    for invalid in (-1, 0, 65):
+        with pytest.raises(ValueError):
+            _C._grad_reduce_workspace_elements(invalid)
+    for invalid in (True, 3.5):
+        with pytest.raises(TypeError):
+            _C._grad_reduce_workspace_elements(invalid)
 
 
 def run_case(rank, local_rank, R, case):
@@ -83,12 +86,7 @@ def run_case(rank, local_rank, R, case):
     blocks = case["num_sms"]
     seed = case.get("seed", 0)
 
-    scratch_elements = _udma_scratch_elements(blocks, R, B)
-    if scratch_elements * 4 > _UDMA_SCRATCH_LIMIT_BYTES:
-        pytest.skip(
-            f"{case['name']}: canonical UDMA scratch would need "
-            f"{scratch_elements * 4 >> 30} GiB per rank "
-            f"(contract 512*1024*max(2*min(blocks,64),R*B))")
+    scratch_elements = _C._grad_reduce_workspace_elements(blocks)
 
     plan = PLAN_BUILDERS[case.get("plan", "ring")](R, B, epn, dev, seed)
     grads_fn, slot_fn = _make_data_fns(
@@ -108,13 +106,30 @@ def run_case(rank, local_rank, R, case):
         # Only the B-slot source bank is symmetric; the scratch is setup-owned.
         reduce_buffers_src, _, _ = create_vmm_physical(
             (B, H, Hp), torch.float32, local_device_index(local_rank))
-        udma_workspace = torch.empty(
-            scratch_elements, dtype=torch.float32, device=dev)
+        ordered = case.get("plan") == "ordered"
+        # Exercise a sliced, exact-capacity workspace only in the guarded case.
+        scratch = torch.empty(scratch_elements + (129 if ordered else 0), dtype=torch.float32, device=dev)
+        udma_workspace = scratch[1:-128] if ordered else scratch
 
         _configure_udma_env(True)
         if not ShmemRuntime.is_initialized():
             init_shmem(group=None, enable_udma=True, qp_count=2)
         reduce_buffers = sym_tensor(reduce_buffers_src)
+
+        def submit(workspace=udma_workspace):
+            launch_grad_reduce_targets(target_ptrs, reduce_buffers, plan, rank=rank,
+                                       num_sms=blocks, udma_workspace=workspace)
+
+        if ordered:
+            scratch[0].fill_(-1)
+            scratch[-128:].fill_(-1)
+            with pytest.raises(RuntimeError, match="udma_workspace must be local FP32 scratch"):
+                submit(udma_workspace[:-1])
+            _check_ordered(rank, R, plan, grads_fn, slot_fn, target_table, reduce_buffers, submit)
+            intact = ((scratch[0] == -1) & (scratch[-128:] == -1).all()).to(torch.int32)
+            dist.all_reduce(intact, op=dist.ReduceOp.MIN)
+            assert intact.item() == 1, "UDMA grad_reduce wrote outside workspace"
+            return
 
         reduce_buffers.zero_()
         target_table.copy_(grads_fn())
@@ -122,10 +137,7 @@ def run_case(rank, local_rank, R, case):
         torch.npu.synchronize()
         dist.barrier()
 
-        launch_grad_reduce_targets(
-            target_ptrs, reduce_buffers, plan, rank=rank, num_sms=blocks,
-            udma_workspace=udma_workspace,
-        )
+        submit()
         torch.npu.synchronize()
         dist.barrier()
 
@@ -177,8 +189,8 @@ def test_grad_reduce_targets_udma_custom_class(dist_env, shape, monkeypatch):
     wanted = [float(100 + local - 1 - expert) for expert in range(local)]
     op = GradReduceOp(ws_bytes=0, num_sms=blocks)
     # Match launch_grad_reduce_targets / native GradReduceTargets' scratch contract.
-    elements = 512 * 1024 * max(2 * min(blocks, 64), ranks * b)
-    ctx = dict(E=ranks * local, R=ranks, B=b,
+    elements = _C._grad_reduce_workspace_elements(blocks)
+    ctx = dict(E=ranks * local, R=ranks, B=b, _grad_reduce_use_udma=True,
                _grad_reduce_target_workspace=torch.empty(elements, dtype=torch.float32, device=device))
     _KEEPALIVE.extend((targets, table, op, ctx))
     plan_cases = ("random", "empty", "asymmetric", "hotspot", "ring")

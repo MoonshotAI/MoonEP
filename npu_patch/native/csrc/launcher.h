@@ -142,15 +142,13 @@ void LaunchMoonEPUdmaCombineServerDedupKernel(
     const ascend_moonep::MoonEPUdmaCombineTilingData& tiling,
     uint64_t magic);
 
-// Legacy rank-level dedup combine: workspace and its bandwidth scratch tail are
-// rank-local host tensors, not the symmetric PUT workspace.
+// Rank Combine staging is a local tensor, not the symmetric PUT workspace.
 void LaunchMoonEPUdmaCombineLegacyKernel(
-    torch::Tensor hidden, torch::Tensor weights, torch::Tensor sync_buffer,
+    torch::Tensor hidden, torch::Tensor weights,
     torch::Tensor dst, torch::Tensor groups, torch::Tensor dups,
     torch::Tensor counts, torch::Tensor out, torch::Tensor outw,
-    void* bandwidth_scratch, void* local_workspace,
-    const ascend_moonep::MoonEPUdmaCombineTilingData& tiling,
-    uint64_t magic);
+    void* local_workspace,
+    const ascend_moonep::MoonEPUdmaCombineTilingData& tiling);
 
 void LaunchPlanningMetadataOnly(
     torch::Tensor dst, torch::Tensor groups, torch::Tensor dups, torch::Tensor counts,

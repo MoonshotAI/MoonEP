@@ -48,6 +48,7 @@ else:
         time_kernel,
         time_text,
     )
+from npu_patch import _C
 from npu_patch._device import local_device_index
 from npu_patch.buffer_c import (
     create_vmm_physical,
@@ -139,8 +140,8 @@ def parse_args(argv=None):
     # with arbitrary mappings between slots and local experts.
     if min(args.epn, args.B, args.H, args.Hp, args.iters) <= 0 or args.warmup < 0 or args.nremote < 0:
         ap.error("dimensions/iters must be positive; warmup/nremote must be nonnegative")
-    if args.num_sms is not None and not 8 <= args.num_sms <= 56:
-        ap.error("num-sms must be in 8..56")
+    if args.num_sms is not None and not 1 <= args.num_sms <= 64:
+        ap.error("num-sms must be in 1..64")
     return args
 
 
@@ -173,7 +174,7 @@ def bench_case(case, args, rank, group, R, local_rank):
     # (symmetric base).
     slots_src, _, _ = create_vmm_physical([B, H, Hp], torch.float32, local_rank)
     slots_src.zero_()
-    workspace = (torch.empty(512 * 1024 * max(2 * min(num_sms, 64), R * B),
+    workspace = (torch.empty(_C._grad_reduce_workspace_elements(num_sms),
                              dtype=torch.float32, device=dev)
                  if args.use_udma else None)
     torch.npu.synchronize()
@@ -247,6 +248,8 @@ def main():
     rank, world_size, local_rank = setup()
     local_rank = local_device_index(local_rank)
     args.use_udma = apply_engine(args.engine)
+    if not args.use_udma and args.num_sms is not None and not 8 <= args.num_sms <= 56:
+        raise SystemExit("MTE num-sms must be in 8..56")
     R = args.ep_size if args.ep_size is not None else world_size
     assert R >= 2, "grad-reduce benchmark requires at least 2 ranks"
     assert R <= world_size, f"--ep-size {R} exceeds world size {world_size}"

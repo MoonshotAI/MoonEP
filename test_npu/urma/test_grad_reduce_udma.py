@@ -77,6 +77,15 @@ def _plan_empty(R, B, epn, dev, seed=0):
     return torch.full((R, B), -1, dtype=torch.int32).to(dev)
 
 
+def _plan_ordered(R, B, epn, dev, seed=0):
+    # More than one batch even with two ranks. Include a hole between
+    # contributions and a separate remote target on every PE.
+    plan = torch.zeros((R, B), dtype=torch.int32)
+    plan[:, 3] = -1
+    plan[:, -1] = (torch.arange(R, dtype=torch.int32) + 1) % R * epn + 1
+    return plan.to(dev)
+
+
 def _plan_fan_in(R, B, epn, dev, seed=0):
     assert 2 * R <= B, f"fan_in plan needs B >= 2R, got B={B}, R={R}"
     plan = torch.full((R, B), -1, dtype=torch.int32)
@@ -133,6 +142,7 @@ def _plan_random(R, B, epn, dev, seed=0):
 
 
 PLAN_BUILDERS = {
+    "ordered": _plan_ordered,
     "ring": _plan_ring,
     "empty": _plan_empty,
     "fan_in": _plan_fan_in,
@@ -171,6 +181,21 @@ def _randn(shape, seed, dev):
 
 def _make_data_fns(mode, rank, epn, B, H, Hp, dev, seed):
     """Return (grads_fn, slot_fn). Grads cover the local ``epn`` home experts."""
+    if mode == "cancellation":
+        # The +1s between +2**25 and -2**25 are lost in FP32. The final
+        # spatially varying small add identifies which source was last.
+        tag = _grad_values(1, H, Hp, dev)[0]
+
+        def slots(src):
+            values = torch.ones((B, H, Hp), dtype=torch.float32, device=dev)
+            values[0].fill_(2**25)
+            values[3].fill_(-1234.5)
+            values[-3].fill_(-(2**25))
+            values[-2].copy_(tag + src + 1)
+            values[-1].fill_(src + 0.25)
+            return values
+
+        return lambda: _grad_values(epn, H, Hp, dev) + 0.5, slots
     if mode == "affine":
         return (
             lambda: _grad_values(epn, H, Hp, dev),
@@ -206,6 +231,29 @@ def _expected_for_rank(rank, R, epn, B, plan_cpu, grads_fn, slot_fn):
                 if 0 <= local_expert < epn:
                     expected[local_expert].add_(slot_vals[b])
     return expected.clone()
+
+
+def _check_ordered(rank, R, plan, grads_fn, slot_fn, home, slots, submit):
+    """Replay identical inputs against sequential FP32 adds in rb=src*B+b order."""
+    plan_cpu = plan.cpu()
+    initial, inputs = grads_fn(), slot_fn(rank)
+    expected = _expected_for_rank(rank, R, len(home), len(slots), plan_cpu, grads_fn, slot_fn)
+    cleared = inputs.clone()
+    for b in (plan_cpu[rank] >= 0).nonzero().flatten().tolist():
+        cleared[b].zero_()
+
+    for iteration in range(10):
+        home.copy_(initial)
+        slots.copy_(inputs)
+        torch.npu.synchronize()
+        dist.barrier()
+        submit()
+        torch.npu.synchronize()
+        home_ok = torch.equal(home.view(torch.int32), expected.view(torch.int32))
+        slots_ok = torch.equal(slots.view(torch.int32), cleared.view(torch.int32))
+        ok = torch.tensor([int(home_ok and slots_ok)], dtype=torch.int32, device=home.device)
+        dist.all_reduce(ok, op=dist.ReduceOp.MIN)
+        assert ok.item() == 1, f"ordered URMA iteration={iteration} rank={rank} home={home_ok} slots={slots_ok}"
 
 
 def _verify_reduce(rank, R, epn, B, plan_cpu, grads_fn, slot_fn,
@@ -253,6 +301,11 @@ def _verify_reduce(rank, R, epn, B, plan_cpu, grads_fn, slot_fn,
 # ---------------------------------------------------------------------------
 
 CASES = [
+    # 17 hot slots per source, one ring target and one untouched expert.
+    # A full batch spans both banks plus a tail even at the 128 MiB cap.
+    *({"name": f"ordered_multiwindow_{workers}sms", "epn": 3, "H": 1025, "Hp": 1024,
+       "base_B": 19, "num_sms": workers, "plan": "ordered", "data": "cancellation"}
+      for workers in (8, 33, 64)),
     {"name": "prod_4096x16_896", "epn": 112, "H": 7168,
      "Hp": 3072, "base_B": 112, "num_sms": 32},
     {"name": "single_tile", "epn": 4, "H": 128, "Hp": 128,
@@ -362,15 +415,20 @@ def run_case(rank, local_rank, R, case):
         expert_grads = sym_tensor(expert_grads_src)
         reduce_buffers = sym_tensor(reduce_buffers_src)
 
+        def submit():
+            _launch_grad_reduce(expert_grads, reduce_buffers, plan, epn, H, Hp, R, B, rank, blocks)
+
+        if case.get("plan") == "ordered":
+            _check_ordered(rank, R, plan, grads_fn, slot_fn, expert_grads, reduce_buffers, submit)
+            return
+
         reduce_buffers.zero_()
         expert_grads.copy_(grads_fn())
         reduce_buffers.copy_(slot_fn(rank))
         torch.npu.synchronize()
         dist.barrier()
 
-        _launch_grad_reduce(
-            expert_grads, reduce_buffers, plan, epn, H, Hp, R, B, rank, blocks,
-        )
+        submit()
         torch.npu.synchronize()
         dist.barrier()
 

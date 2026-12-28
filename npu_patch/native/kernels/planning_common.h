@@ -61,8 +61,6 @@ constexpr int32_t kDstSimtMinChunkElems = 32;
 constexpr int32_t kDstSimtMaxChunkElems = 128;
 constexpr int32_t kDstSimtContextElems = 16;
 constexpr int32_t kDstSimtContextBytes = kDstSimtContextElems * kInt32Bytes;
-constexpr int32_t kMaxDuplicateInt32Elems =
-    kPlanningUbSizeBytes / kInt32Bytes;
 static_assert((kDupSrcTileElems * kInt32Bytes) % 32 == 0);
 static_assert(
     (kPrefetchSimtMaxThreads & (kPrefetchSimtMaxThreads - 1)) == 0);
@@ -137,6 +135,8 @@ struct SourceDupPartition {
 
 struct SourceDupUbLayout {
     int32_t route_tile_elems;
+    int32_t raw_groups_per_token;
+    int32_t max_group_count;
     int32_t count_bytes;
     int32_t staging_bytes;
     int32_t prefix_offset;
@@ -466,6 +466,7 @@ __aicore__ inline void InitSourceDupPartition(
 
 }
 
+template <bool RankUrma = false>
 __aicore__ inline void InitSourceDupUbLayout(
     const SourceDupConfig& config,
     SourceDupUbLayout& layout) {
@@ -488,15 +489,22 @@ __aicore__ inline void InitSourceDupUbLayout(
         AlignUpBytes(rank_count * 5 * kInt32Bytes, 32);
     layout.raw_group_offset = layout.meta_offset + meta_bytes;
 
-    const int32_t max_group_count = layout.route_tile_elems / 2;
+    // Each Rank URMA group needs a distinct destination and at least two
+    // routes from the same token. In particular, odd-K tokens cannot pair up.
+    layout.raw_groups_per_token = RankUrma ? IntMin(config.topk / 2, rank_count) : config.topk / 2;
+    const int32_t max_group_count = RankUrma
+        ? tokens_per_tile * layout.raw_groups_per_token
+        : layout.route_tile_elems / 2;
+    layout.max_group_count = max_group_count;
     const int32_t group_send_elems =
         max_group_count * 3 + rank_count * 7 > rank_count * 2
             ? max_group_count * 3 + rank_count * 7
             : rank_count * 2;
+    // Rank URMA stores three unpacked int32 fields per raw group; the packed output
+    // reuses this storage and adds up to seven alignment elements per rank.
     const int32_t raw_group_elems =
-        max_group_count * 4 > group_send_elems
-            ? max_group_count * 4
-            : group_send_elems;
+        !RankUrma && max_group_count * 4 > group_send_elems
+            ? max_group_count * 4 : group_send_elems;
     const int32_t raw_group_bytes =
         AlignUpBytes(raw_group_elems * kInt32Bytes, 32);
     layout.raw_loff_offset = layout.raw_group_offset + raw_group_bytes;
@@ -553,7 +561,7 @@ __aicore__ inline void InitSourceDupWorkspaceLayout(
     const int32_t payload_elems =
         layout.loff_offset + config.core_num * layout.loff_stride;
     layout.prebuilt_group_stride = AlignUpInt32(
-        (ub_layout.route_tile_elems / 2) * 3 + config.rank_count * 7);
+        ub_layout.max_group_count * 3 + config.rank_count * 7);
     layout.prebuilt_loff_stride =
         AlignUpInt32(ub_layout.route_tile_elems + config.rank_count * 7);
     layout.prebuilt_group_offset = AlignUpInt32(payload_elems);

@@ -77,6 +77,8 @@ endif()
 # Compile UDMA kernels only when UDMA support is enabled.
 if(ASCEND_MOONEP_UDMA)
     set(ASCEND_MOONEP_UDMA_KERNEL_SOURCES
+        # Keep shared inline device helpers before their callers in the unity TU.
+        kernels/rank_urma_schedule.cpp
         kernels/moonep_combine_udma.cpp
         kernels/moonep_dispatch_udma.cpp
         kernels/moonep_grad_reduce_udma.cpp
@@ -161,6 +163,8 @@ ascend_moonep_add_kernel_library(
 )
 
 if(ASCEND_MOONEP_UDMA)
+    # A device helper must not cross a Bisheng translation-unit boundary.
+    set_property(TARGET ascend_moonep_kernels PROPERTY UNITY_BUILD_BATCH_SIZE 0)
     # Keep the rank and server implementations in separate unity builds.
     # Their device kernels use overlapping file-local helper names.
     ascend_moonep_add_kernel_library(

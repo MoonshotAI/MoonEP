@@ -199,6 +199,26 @@ def _first_route_per_destination(dest_sk: torch.Tensor) -> torch.Tensor:
     return _first_route_per_domain(dest_sk, 1)
 
 
+def stripe_rank_routes(boundaries, ordinals, dest, NvS):
+    """Permute global expert ordinals inside each eight-rank A5 domain."""
+    width = RANKS_PER_SERVER
+    rows = torch.arange(dest.numel(), device=dest.device)
+    first = (dest // width) * width
+    begin = torch.where(first > 0, boundaries[rows, (first - 1).clamp_min(0)], 0)
+    end = boundaries[rows, first + width - 1]
+    previous = torch.where(dest > 0, boundaries[rows, (dest - 1).clamp_min(0)], 0)
+    count = end - begin
+    lanes = 64
+    active = ((count > lanes) & (count >= NvS // 4)
+              & ((previous != begin) | (boundaries[rows, dest] != end)))
+    relative = ordinals - begin
+    lane = relative % lanes
+    striped = begin + lane * (count // lanes) + torch.minimum(lane, count % lanes) + relative // lanes
+    ordinals = torch.where(active, striped, ordinals)
+    dest = torch.searchsorted(boundaries, ordinals.unsqueeze(1), right=True).squeeze(1)
+    return ordinals, dest
+
+
 def _route_destinations(
     topk_all: torch.Tensor,
     tpe_all: torch.Tensor,
@@ -208,6 +228,7 @@ def _route_destinations(
     *,
     dedup_mode: str = "rank",
     ranks_per_server: int = RANKS_PER_SERVER,
+    stripe_rank_placement: bool = False,
     a3_server: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Expected per-route destination/loff/canonical flags for every rank.
@@ -221,6 +242,8 @@ def _route_destinations(
     N = S * K
     E = alloc.shape[0]
     domain_width = ranks_per_server if dedup_mode == "server" else 1
+    stripe = (stripe_rank_placement and dedup_mode == "rank"
+              and R >= RANKS_PER_SERVER and R % RANKS_PER_SERVER == 0)
     alloc_cumsum = alloc.cumsum(1)
     tpe_cumsum = tpe_all.to(torch.int64).cumsum(0)
     prev_count = torch.zeros(R, E, dtype=torch.int64)
@@ -242,7 +265,10 @@ def _route_destinations(
         for base in range(0, N, _ROUTE_CHUNK):
             end = min(base + _ROUTE_CHUNK, N)
             boundaries = alloc_cumsum[experts[base:end]]
-            d[base:end] = (boundaries <= g[base:end, None]).sum(1)
+            ranks = (boundaries <= g[base:end, None]).sum(1)
+            if stripe:
+                g[base:end], ranks = stripe_rank_routes(boundaries, g[base:end], ranks, NvS)
+            d[base:end] = ranks
         dest[r] = d
 
         prev_alloc = torch.where(
@@ -515,6 +541,7 @@ def plan_expectation(
     NvS: int,
     dedup_mode: str = "rank",
     ranks_per_server: int = RANKS_PER_SERVER,
+    stripe_rank_placement: bool = False,
     a3_server: bool = False,
 ) -> PlanExpectation:
     """Build the expected plan for every rank from the full routing."""
@@ -529,7 +556,8 @@ def plan_expectation(
     cu_seqlens, expert_off = plan_layout(alloc, experts_to_copy, R, E, B)
     dest, loff, canonical, raw = _route_destinations(
         topk_all, tpe_all, alloc, expert_off, NvS,
-        dedup_mode=dedup_mode, ranks_per_server=ranks_per_server, a3_server=a3_server,
+        dedup_mode=dedup_mode, ranks_per_server=ranks_per_server,
+        stripe_rank_placement=stripe_rank_placement, a3_server=a3_server,
     )
     dst = encode_dst(raw, canonical)
     pairs, counts = dedup_pairs(

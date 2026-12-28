@@ -46,51 +46,6 @@ void CheckShmem(const c10::intrusive_ptr<ShmemInstance>& shmem) {
     TORCH_CHECK(shmem->Initialized(), "ShmemInstance is not initialized");
 }
 
-
-std::size_t MoonEPUdmaCombineWorkspaceBytes(
-    int64_t S,
-    int64_t H,
-    int64_t K,
-    int64_t R) {
-    TORCH_CHECK(S > 0 && H > 0 && K > 0 && R > 0,
-                "MoonEP UDMA combine workspace requires S/H/K/R > 0");
-    const auto s = static_cast<uint64_t>(S);
-    const auto h = static_cast<uint64_t>(H);
-    const auto k = static_cast<uint64_t>(K);
-    TORCH_CHECK(s <= std::numeric_limits<uint64_t>::max() / k,
-                "MoonEP UDMA combine S*K overflows uint64_t");
-    const uint64_t slots = s * k;
-    TORCH_CHECK(slots <= std::numeric_limits<uint64_t>::max() / h / sizeof(c10::BFloat16),
-                "MoonEP UDMA combine hidden workspace size overflows uint64_t");
-    const uint64_t hidden_bytes = slots * h * sizeof(c10::BFloat16);
-    const uint64_t weight_regions = static_cast<uint64_t>(R);
-    TORCH_CHECK(
-        slots <= std::numeric_limits<uint64_t>::max() /
-            weight_regions / sizeof(float),
-        "MoonEP UDMA combine weight workspace size overflows uint64_t");
-    const uint64_t weight_bytes = weight_regions * slots * sizeof(float);
-    TORCH_CHECK(
-        hidden_bytes <=
-            std::numeric_limits<uint64_t>::max() - weight_bytes,
-        "MoonEP UDMA combine gathered hidden workspace size overflows uint64_t");
-    const uint64_t alignment =
-        ascend_moonep::kMoonEPUdmaCombineBandwidthScratchAlign;
-    TORCH_CHECK(
-        hidden_bytes + weight_bytes <=
-            std::numeric_limits<uint64_t>::max() - (alignment - 1),
-        "MoonEP UDMA combine workspace alignment overflows uint64_t");
-    uint64_t bytes =
-        (hidden_bytes + weight_bytes + alignment - 1) & ~(alignment - 1);
-    TORCH_CHECK(
-        bytes <= std::numeric_limits<uint64_t>::max() -
-            ascend_moonep::kMoonEPUdmaCombineBandwidthScratchBytes,
-        "MoonEP UDMA combine bandwidth scratch size overflows uint64_t");
-    bytes += ascend_moonep::kMoonEPUdmaCombineBandwidthScratchBytes;
-    TORCH_CHECK(bytes <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()),
-                "MoonEP UDMA combine workspace size overflows int64_t");
-    return static_cast<std::size_t>(bytes);
-}
-
 }  // namespace
 
 class ShmemWorkspaceOp : public torch::jit::CustomClassHolder {
@@ -276,14 +231,14 @@ public:
         int64_t num_experts,
         int64_t world_size,
         int64_t core_num,
-        bool server_dedup) const {
+        bool server_dedup, bool use_udma) const {
         return ascend_moonep::ops::PlanningLocalWorkspaceElements(
             num_tokens,
             num_topk,
             num_experts,
             world_size,
             core_num,
-            server_dedup);
+            server_dedup, use_udma);
     }
 
     void compute(
@@ -484,7 +439,7 @@ public:
     void compute(
         torch::Tensor hidden_nvsh,
         c10::optional<torch::Tensor> route_weights_nvs,
-        torch::Tensor sync_buffer,
+        c10::optional<torch::Tensor> /*sync_buffer*/,  // Legacy argument; rank GET uses no signals.
         torch::Tensor dst,
         torch::Tensor dup_groups,
         torch::Tensor dup_loffs,
@@ -495,25 +450,25 @@ public:
         int64_t H,
         int64_t K,
         int64_t R,
-        int64_t rank) {
+        int64_t rank,
+        int64_t num_sms = 32) {
         TORCH_CHECK(
             rank == aclshmem_my_pe(),
             "rank does not match the active CANN-SHMEM PE");
         TORCH_CHECK(
             R == aclshmem_n_pes(),
             "world size does not match the active CANN-SHMEM runtime");
-        const std::size_t workspace_bytes =
-            MoonEPUdmaCombineWorkspaceBytes(S, H, K, R);
+        const int64_t workspace_bytes = ops::RankUrmaCombineWorkspaceBytes(S, H, K, R);
         const bool replace_workspace =
             !local_workspace_.defined() ||
             local_workspace_.device() != hidden_nvsh.device() ||
-            static_cast<std::size_t>(local_workspace_.numel()) < workspace_bytes;
+            local_workspace_.numel() < workspace_bytes;
         if (replace_workspace) {
             if (local_workspace_.defined()) {
                 SynchronizeCurrentNpuStream();
             }
             local_workspace_ = torch::empty(
-                {static_cast<int64_t>(workspace_bytes)},
+                {workspace_bytes},
                 torch::TensorOptions()
                     .device(hidden_nvsh.device())
                     .dtype(torch::kUInt8));
@@ -522,7 +477,6 @@ public:
         ascend_moonep::ops::MoonEPUdmaCombineLegacy(
             hidden_nvsh,
             route_weights_nvs,
-            sync_buffer,
             dst,
             dup_groups,
             dup_loffs,
@@ -534,7 +488,7 @@ public:
             K,
             R,
             rank,
-            local_workspace_);
+            local_workspace_, num_sms);
     }
 
     void compute_prepared(
@@ -600,7 +554,7 @@ static auto planning_registry =
             &ascend_moonep::torch_classes::Planning::local_workspace_elements,
             "", {torch::arg("num_tokens"), torch::arg("num_topk"), torch::arg("num_experts"),
                  torch::arg("world_size"), torch::arg("core_num"),
-                 torch::arg("server_dedup") = false})
+                 torch::arg("server_dedup") = false, torch::arg("use_udma") = false})
         .def("prepare_combine_plan", &ascend_moonep::torch_classes::Planning::prepare_combine_plan)
         .def("compute_fused", &ascend_moonep::torch_classes::Planning::compute_fused)
         .def("compute", &ascend_moonep::torch_classes::Planning::compute,
@@ -647,5 +601,9 @@ static auto combine_urma_registry =
     torch::jit::class_<ascend_moonep::torch_classes::CombineUrma>("AscendMoonEP", "CombineUrma")
         .def(torch::jit::init<>())
         .def("compute_prepared", &ascend_moonep::torch_classes::CombineUrma::compute_prepared)
-        .def("compute", &ascend_moonep::torch_classes::CombineUrma::compute)
+        .def("compute", &ascend_moonep::torch_classes::CombineUrma::compute,
+             "", {torch::arg("hidden_nvsh"), torch::arg("route_weights_nvs"), torch::arg("sync_buffer"),
+                  torch::arg("dst"), torch::arg("dup_groups"), torch::arg("dup_loffs"), torch::arg("dup_counts"),
+                  torch::arg("output_sh"), torch::arg("output_sk"), torch::arg("S"), torch::arg("H"),
+                  torch::arg("K"), torch::arg("R"), torch::arg("rank"), torch::arg("num_sms") = int64_t{32}})
         .def("destroy", &ascend_moonep::torch_classes::CombineUrma::destroy);

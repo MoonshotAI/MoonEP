@@ -219,12 +219,18 @@ put/get/signal/free 需要 Buffer 时现场构造）。
 ### Ascend 的 barrier 与 `Buffer.num_sms`
 
 A2、A3、A5 的 MoonEP on-stream WORLD barrier 默认使用 `aiv-unified`，只启动 AIV，
-保留 `quiet + team sync`。有 Buffer 时使用归一后的 `num_sms`，无 Buffer 时使用 32。
-`Buffer.num_sms` 缺省为 32；纯 MTE 的正整数请求限制到 `[8, 56]`，超界时告警；只要
-实际启用了任一 URMA 算子，就告警并使用 `num_sms=32`。核数不会按各 rank 的配额悄悄调小。
+保留 `quiet + team sync`。Rank 的 `num_sms=None`（benchmark 的 `auto`）和显式 `32`
+都使用 32 核预算，不自动扩核。Dispatch 和 Combine 走 MTE 时各自限制在 8–56 核；
+A5 Rank URMA 可在设备和流资源足够时显式请求 64；Planning
+及其统一屏障最多 56，Rank URMA Dispatch 的规划和通信阶段最多 32。Rank URMA 的
+`num_sms` 下限为 `max(8, RankUrmaGroupWidth(R))`：EP8 至少 8，EP16/32/48/64
+至少 16，EP24/40 至少 8；本地阶段不超过请求与流配额。
+Server 使用 URMA Dispatch 或 Combine 时，Buffer 核数预算固定为 32，Server URMA Combine
+内核仍有自己的调度。所有 rank 须使用相同预算，独立 DispatchProfile 沿用 32 行 ABI。
 
 MTE pull 和指针 push 预取都使用传入的 `num_sms`，不读整卡 AICore 数；低层指针
-push 未指定 `num_sms` 时用 32。URMA pull 固定 32，包括不经过 Buffer 的低层调用；
+push 未指定 `num_sms` 时用 32。URMA pull 的底层接口允许 1–64 核；
+A5 BF16 URMA pull 在 QP0/QP1 独立且数据对齐时，默认按约 3:1 分段预取，否则串行回退。
 URMA 指针 push 的搬运仍只用一个 worker，前后的 WORLD barrier 独立选择模式和核数。
 
 `barrier_mode` 支持 `mixed`、单 AIV 的 `aiv` 和 `aiv-unified`。`Buffer(barrier_mode=...)`
@@ -276,16 +282,23 @@ buffer.destroy()
 
 ### ubmem（MTE）与 urma（URMA/UDMA）路径：初始化与调用
 
-构造 `Buffer` 时用 `use_udma` 选择传输方式，也可以用 `*_use_udma` 单独设置某个算子。
+`Buffer` 默认 `use_udma=False, dedup_mode="rank"`。Dispatch、Combine、Prefetch
+和 Reduce Grad 可通过 `use_udma` 和对应的 `*_use_udma` 参数选路，Planning 的通信
+始终走 MTE。Buffer 在构造时固定各算子的选路，不受其他 Buffer 或后续环境变量修改影响。
 
-- **ubmem / MTE 路径**（`use_udma=False`，默认）：AscendC kernel 走 MTE2/MTE3
-  搬运。无论传不传 `use_udma`，非 A5 芯片都会自动回落 MTE。
-- **urma / UDMA 路径**（`use_udma=True`，仅 Ascend950/A5）：dispatch / combine /
-  prefetch / reduce_grad 走 UDMA。A5 的 Planning 使用 SIMT，A3 使用 SIMD。
+| 构建与传输 | `rank` 去重 | `server` 去重 |
+| --- | --- | --- |
+| A3 MTE | 支持 | 支持，默认连续 16 个 rank 一组，编译时可改为 8 |
+| A3 请求 URMA | 沿用 MTE | 沿用 A3 MTE Server 的限制 |
+| A5 MTE（默认） | 支持 | 支持，连续 8 个 rank 一组，需启用 UDMA 支持的构建 |
+| Ascend950/A5 URMA | 支持，EP8/16/32/64/128 均可 | 支持，连续 8 个 rank 一组 |
 
-`Buffer` 构造时会设置进程级环境变量（`ASCEND_MOONEP_USE_UDMA` 与每算子
-`ASCEND_MOONEP_{OP}_USE_UDMA`），供底层入口使用。Buffer 的 Dispatch 和 Combine
-直接使用该实例的传输配置。
+例如 A5 上 `use_udma=True, dispatch_use_udma=False` 让 Dispatch 走 MTE、Combine
+走 URMA。A5 使用 SIMT Planning，A3 使用 SIMD Planning。仅 Server URMA Combine
+需要预生成的 Combine 执行计划。独立 launcher 未指定后端时读取对应的环境变量。
+Rank URMA Combine 使用本地 GET 暂存，不再注册 Combine 信号 VMM。`H` 须是 8 的倍数且
+不超过 8192；`K>16` 的完整链路需 A5 Rank URMA。切换版本时需同时重编 Host 和 Kernel，
+同一 WORLD 不得混用不同版本的描述符布局。URMA Prefetch 和 Grad Reduce 由两种去重模式共享。
 
 ```python
 # urma：dispatch/combine/prefetch/reduce_grad 走 URMA，A5 Planning 仍使用 SIMT
@@ -296,8 +309,8 @@ buffer = Buffer(S, H, K, E, R, B=B, num_sms=32, group=dist.group.WORLD,
                 explicitly_destroy=True, use_udma=False)
 ```
 
-初始化时 `enable_udma` 必须与 `use_udma` 一致（URMA 对称堆带 UDRMA/QP 配置），
-URMA 用 `qp_count` 指定每 rank 的 Dispatch UDMA QP 数：
+只要 Buffer 的任一算子选择 URMA，初始化 SHMEM 就要传 `enable_udma=True`；
+全 MTE 时传 `False`。URMA 用 `qp_count` 指定每对 peer 的 QP 数：
 
 ```python
 # urma：enable_udma=True + qp_count
@@ -332,7 +345,8 @@ bash npu_patch/scripts/run_test.sh --soc_type Ascend950 --dedup-mode server
 Pass `dedup_mode="server"` together with `use_udma=True` when constructing
 a Buffer on Ascend950. Server dedup groups eight consecutive ranks and
 uses two UDMA QPs per peer. Planning builds the server Combine execution plan
-alongside routing. Call `Buffer.prepare_combine_plan(plan)` collectively before
+alongside routing. Server Combine uses 64 AIVs; the launch stream must allow
+that width. Call `Buffer.prepare_combine_plan(plan)` collectively before
 using a manually constructed server plan for Combine.
 
 ```bash

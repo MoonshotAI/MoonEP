@@ -54,20 +54,15 @@ def required_shmem_bytes(args) -> int:
     E = num_experts(args)
     align8 = lambda value: align_up(value, 8)
     dup_rank_counts_off = align8(E)
-    dup_groups_off = dup_rank_counts_off + 2 * args.R * 8
+    dup_groups_off = dup_rank_counts_off + 2 * args.R * 8 + align8(args.R)
     dup_loffs_off = dup_groups_off + align8(N * 3)
     planning_workspace_bytes = (dup_loffs_off + align8(N)) * 4
-    # combine_sync_buffer: independent combine grant/done cacheline pool
-    # [R * kCombineMaxGroupWidth(16) * 2 signal slots * 512].
-    combine_sync_buffer_bytes = args.R * 16 * 2 * 512
-    # dispatch_sync_buffer: the Token control area plus four rounds of local sync area for 16 Token AIVs.
-    dispatch_sync_buffer_bytes = args.R * 16 * 6 * 512 + 16 * 4 * 512
+    dispatch_sync_buffer_bytes = args.R * 16 * 6 * 512
     return (
         N * args.H * 2
         + N * 4
         + 3 * 4
         + planning_workspace_bytes
-        + combine_sync_buffer_bytes
         + dispatch_sync_buffer_bytes
         + 2 * OP_WORKSPACE_BYTES
     )

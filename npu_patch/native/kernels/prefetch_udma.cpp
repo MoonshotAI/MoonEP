@@ -8,22 +8,25 @@
 
 using namespace AscendC;
 
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+// The build macro is available in both Bisheng passes, unlike __NPU_ARCH__.
+#if defined(ASCEND_MOONEP_UDMA) && ASCEND_MOONEP_UDMA == 1
 
+// SHMEM's queue types exist only in the device pass. The kernel symbol below
+// must still be visible to the host pass for generation of the launch stub.
+#if defined(__CCE_AICORE__) || defined(__CCE_KT_TEST__)
 namespace {
 
-constexpr int32_t kUdmaCannShmemInternalUbStartBytes = 188 * 1024;
 constexpr int64_t kUdmaPrefetchUbScratchOffset = 64;
-constexpr int32_t kUdmaUbExpertTabOffset = kUdmaPrefetchUbScratchOffset;
 constexpr int32_t kUdmaUbAlignBytes = 32;
 constexpr int64_t kUdmaMaxTransferBytes = 256LL * 1024 * 1024;
 constexpr uint32_t kUdmaLocalCopyMaxBytes = 65504;
 constexpr uint32_t kUdmaWqeElements = 256;
-
-__aicore__ inline int32_t UdmaAlignUp(int32_t value, int32_t alignment)
-{
-    return (value + alignment - 1) / alignment * alignment;
-}
+constexpr int64_t kAlignElements = kUdmaUbAlignBytes / sizeof(bfloat16_t);
+constexpr int64_t kWindowElements = 64LL * 1024 * 1024 / sizeof(bfloat16_t);
+constexpr uint32_t kMaxOutstanding = 8;
+static_assert(kUdmaPrefetchUbScratchOffset + kUdmaWqeElements * sizeof(bfloat16_t) +
+              kUdmaLocalCopyMaxBytes + kUdmaUbAlignBytes <= 188 * 1024,
+              "Prefetch UB overlaps the SHMEM reserved region");
 
 __aicore__ inline int32_t UdmaAivWorkerIndex()
 {
@@ -66,119 +69,178 @@ __aicore__ inline void UdmaCopyLocalExpertChunk(
     }
 }
 
+__aicore__ inline bool HasIndependentQueues(__gm__ const aclshmemi_udma_wq_ctx_t* table,
+    int32_t rank, int32_t ranks, int32_t peer, uint32_t num_qps)
+{
+    const uint64_t base = static_cast<uint64_t>(peer) * num_qps;
+    const uint64_t first = table[base].state_addr;
+    const uint64_t second = table[base + 1].state_addr;
+    if (first == 0 || second == 0 || first == second) return false;
+    for (int32_t other = 0; other < ranks; ++other) {
+        if (other == rank || other == peer) continue;
+        for (uint32_t q = 0; q < 2; ++q) {
+            const uint64_t state = table[static_cast<uint64_t>(other) * num_qps + q].state_addr;
+            if (state == first || state == second) return false;
+        }
+    }
+    return true;
+}
+
+// A window never crosses a (peer, QP) boundary. Only the producer drains it.
+struct GetWindow {
+    uint32_t wqes = 0;
+    int64_t elements = 0;
+};
+
+__aicore__ inline void PrefetchRange(__gm__ bfloat16_t* dst, __gm__ bfloat16_t* src,
+    int64_t length, int32_t rank, int32_t peer, uint32_t qp,
+    __ubuf__ bfloat16_t* scratch, __ubuf__ bfloat16_t* ub, GetWindow* window)
+{
+    constexpr int64_t max_elements = kUdmaMaxTransferBytes / sizeof(bfloat16_t);
+    const int64_t limit = window ? kWindowElements : max_elements;
+    for (int64_t off = 0; off < length;) {
+        const int64_t left = length - off;
+        const uint32_t count = static_cast<uint32_t>(left < limit ? left : limit);
+        if (peer == rank) {
+            UdmaCopyLocalExpertChunk(dst + off, src + off, count, ub);
+        } else if (!window) {
+            // Default API is also valid in relay builds, unlike explicit QP calls.
+            aclshmemx_udma_get_nbi(dst + off, src + off, scratch, count, peer, EVENT_ID0);
+            aclshmemx_udma_quiet(peer);
+        } else {
+            if (window->wqes && (window->wqes == kMaxOutstanding || window->elements + count > limit)) {
+                aclshmemx_udma_qp_quiet(peer, qp);
+                window->wqes = 0;
+                window->elements = 0;
+            }
+            aclshmemx_udma_qp_get_nbi(dst + off, src + off, scratch, count, peer, qp, EVENT_ID0);
+            ++window->wqes;
+            window->elements += count;
+        }
+        off += count;
+    }
+}
+
+__aicore__ inline void PrefetchUdma(GM_ADDR sources, GM_ADDR slots, GM_ADDR requests,
+    int64_t experts, int64_t elements, int64_t num_slots)
+{
+    const int32_t rank = aclshmem_my_pe();
+    const int32_t ranks = aclshmem_n_pes();
+    const uint32_t groups = static_cast<uint32_t>(GetBlockNum()) / 2;
+    const int64_t epn = (experts + ranks - 1) / ranks;
+    const uint32_t worker = static_cast<uint32_t>(UdmaAivWorkerIndex());
+    const uint32_t group = worker / 2;
+    const uint32_t qp = worker % 2;
+    // The WORLD sync has already run. An unpaired trailing AIV has no data work.
+    if (worker != 0 && (group >= groups || group >= static_cast<uint32_t>(ranks))) {
+        return;
+    }
+    __gm__ const aclshmemi_udma_wq_ctx_t* qp_table = nullptr;
+    uint32_t num_qps = 0;
+    const bool aligned = elements % kAlignElements == 0 &&
+        (reinterpret_cast<uintptr_t>(sources) | reinterpret_cast<uintptr_t>(slots)) % kUdmaUbAlignBytes == 0;
+    if (!ACLSHMEM_RELAY_SUPPORTED && ranks > 1 && groups > 0 && aligned) {
+        auto* udma = aclshmemi_udma_qp_info_fetch();
+        num_qps = udma->qp_num;
+        if (num_qps >= 2) {
+            qp_table = reinterpret_cast<__gm__ const aclshmemi_udma_wq_ctx_t*>(
+                aclshmemi_udma_active_table(udma)->sq_ptr);
+        }
+    }
+    if (!qp_table && worker != 0) {
+        return;
+    }
+    auto* source = reinterpret_cast<__gm__ bfloat16_t*>(sources);
+    auto* destination = reinterpret_cast<__gm__ bfloat16_t*>(slots);
+    const auto* plan = reinterpret_cast<__gm__ const int32_t*>(requests);
+    TPipe pipe;
+    TBuf<TPosition::VECOUT> reserve, wqe_buf, copy_buf;
+    pipe.InitBuffer(reserve, kUdmaPrefetchUbScratchOffset);
+    pipe.InitBuffer(wqe_buf, kUdmaWqeElements * sizeof(bfloat16_t));
+    pipe.InitBuffer(copy_buf, kUdmaLocalCopyMaxBytes + kUdmaUbAlignBytes);
+    auto wqe = wqe_buf.Get<bfloat16_t>();
+    auto copy = copy_buf.Get<bfloat16_t>();
+    auto* scratch = reinterpret_cast<__ubuf__ bfloat16_t*>(wqe.GetPhyAddr());
+    auto* ub = reinterpret_cast<__ubuf__ bfloat16_t*>(copy.GetPhyAddr());
+    Duplicate(wqe, static_cast<bfloat16_t>(0), kUdmaWqeElements);
+    SetFlag<HardEvent::V_S>(EVENT_ID2);
+    WaitFlag<HardEvent::V_S>(EVENT_ID2);
+
+    // Give QP1 a whole number of aligned units, never an unaligned tail.
+    const int64_t mid = elements - elements / (4 * kAlignElements) * kAlignElements;
+    // A worker owns each (peer, QP); reuse worker pairs in waves for larger EP sizes.
+    for (uint32_t p = group; qp_table && p < static_cast<uint32_t>(ranks); p += groups) {
+        const int32_t peer = static_cast<int32_t>((static_cast<uint32_t>(rank) + 1 + p) % ranks);
+        const bool local = peer == rank;
+        if (local && qp != 0) continue;
+        const int64_t begin = qp == 0 ? 0 : mid;
+        const int64_t end = local || qp != 0 ? elements : mid;
+        if (begin == end) continue;
+        bool queue_checked = local;
+        GetWindow pending{};
+        for (int64_t slot = 0; slot < num_slots; ++slot) {
+            const int32_t expert = plan[slot];
+            if (expert < 0 || expert >= experts || expert / epn != peer) continue;
+            if (!queue_checked) {
+                // Check both QPs before either worker can write this peer.
+                if (!HasIndependentQueues(qp_table, rank, ranks, peer, num_qps)) break;
+                queue_checked = true;
+            }
+            PrefetchRange(destination + slot * elements + begin, source + (expert % epn) * elements + begin,
+                          end - begin, rank, peer, qp, scratch, ub, &pending);
+        }
+        if (pending.wqes) aclshmemx_udma_qp_quiet(peer, qp);
+    }
+    // Worker zero handles the whole plan when striping is unavailable. Otherwise
+    // it owns just the rejected peers, including all aliases of a shared QP.
+    if (worker == 0) {
+        int32_t last_peer = -1;
+        bool independent = false;
+        for (int64_t slot = 0; slot < num_slots; ++slot) {
+            const int32_t expert = plan[slot];
+            if (expert < 0 || expert >= experts) continue;
+            const int32_t peer = static_cast<int32_t>(expert / epn);
+            if (qp_table) {
+                if (peer == rank) continue;
+                if (peer != last_peer) {
+                    last_peer = peer;
+                    independent = HasIndependentQueues(qp_table, rank, ranks, peer, num_qps);
+                }
+                if (independent) continue;
+                if (!qp_table[static_cast<uint64_t>(peer) * num_qps].state_addr) {
+                    AscendC::printf("URMA GET queue unavailable: peer=%d qp=0\n", peer);
+                    trap();
+                    return;
+                }
+            }
+            GetWindow pending{};
+            PrefetchRange(destination + slot * elements, source + (expert % epn) * elements,
+                          elements, rank, peer, 0, scratch, ub, qp_table ? &pending : nullptr);
+            if (pending.wqes) aclshmemx_udma_qp_quiet(peer, 0);
+        }
+    }
+    // A global quiet could poll another owner's CQ. Preserve it only when
+    // worker zero was the sole producer, including the relay path.
+    if (qp_table) {
+        aclshmemx_mte_quiet();
+    } else {
+        aclshmem_quiet();
+    }
+}
 }  // namespace
+#endif
 
 extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void prefetch_weight_kernel_udma(
-    GM_ADDR remote_expert_addr,
-    GM_ADDR prefetch_buffers_addr,
-    GM_ADDR experts_to_copy_addr,
-    int64_t E,
-    int64_t H,
-    int64_t Hp,
-    int64_t B)
+    GM_ADDR sources, GM_ADDR slots, GM_ADDR requests, int64_t experts,
+    int64_t hidden, int64_t hidden_prime, int64_t num_slots)
 {
-    if ASCEND_IS_AIC {
-        return;
-    }
+#if defined(__CCE_AICORE__) || defined(__CCE_KT_TEST__)
+    if ASCEND_IS_AIC { return; }
     aclshmemx_sync_vec_all();
-    // UDMA is shared by the whole UB and must only be driven by one AIV.
-    const int32_t block = UdmaAivWorkerIndex();
-    if (block != 0) {
-        return;
-    }
-    __gm__ bfloat16_t* remote_expert_ptr =
-        reinterpret_cast<__gm__ bfloat16_t*>(remote_expert_addr);
-    __gm__ bfloat16_t* prefetch_ptr =
-        reinterpret_cast<__gm__ bfloat16_t*>(prefetch_buffers_addr);
-    __gm__ int32_t* plan =
-        reinterpret_cast<__gm__ int32_t*>(experts_to_copy_addr);
-
-    const int32_t ranks = aclshmem_n_pes();
-    const int64_t epn = (E + ranks - 1) / ranks;
-    const int32_t my_rank = aclshmem_my_pe();
-    const int32_t expert_tab_bytes = UdmaAlignUp(
-        static_cast<int32_t>(2 * B * static_cast<int64_t>(sizeof(int32_t))),
-        kUdmaUbAlignBytes);
-    const int32_t data_offset = UdmaAlignUp(
-        kUdmaUbExpertTabOffset + expert_tab_bytes, kUdmaUbAlignBytes);
-    const int32_t wqe_size = kUdmaWqeElements * sizeof(bfloat16_t);
-
-    TPipe pipe;
-    TBuf<TPosition::VECOUT> tab_buf, wqe_buf, ub_buf;
-    pipe.InitBuffer(tab_buf, data_offset);
-    pipe.InitBuffer(wqe_buf, wqe_size);
-    pipe.InitBuffer(
-        ub_buf,
-        kUdmaCannShmemInternalUbStartBytes - wqe_size - data_offset);
-    LocalTensor<int32_t> expert_tab_local = tab_buf.Get<int32_t>();
-    LocalTensor<int32_t> slot_tab_local = expert_tab_local[B];
-    LocalTensor<bfloat16_t> wqe_local = wqe_buf.Get<bfloat16_t>();
-    LocalTensor<bfloat16_t> ub_local = ub_buf.Get<bfloat16_t>();
-
-    __ubuf__ int32_t* expert_tab =
-        reinterpret_cast<__ubuf__ int32_t*>(expert_tab_local.GetPhyAddr());
-    __ubuf__ int32_t* slot_tab =
-        reinterpret_cast<__ubuf__ int32_t*>(slot_tab_local.GetPhyAddr());
-    __ubuf__ bfloat16_t* wqe_scratch =
-        reinterpret_cast<__ubuf__ bfloat16_t*>(wqe_local.GetPhyAddr());
-    __ubuf__ bfloat16_t* ub =
-        reinterpret_cast<__ubuf__ bfloat16_t*>(ub_local.GetPhyAddr());
-    Duplicate(wqe_local, static_cast<bfloat16_t>(0), kUdmaWqeElements);
-
-    int64_t active_experts = 0;
-    for (int64_t slot = 0; slot < B; ++slot) {
-        const int32_t expert = plan[slot];
-        if (expert >= 0 && expert < E) {
-            expert_tab[active_experts] = expert;
-            slot_tab[active_experts] = slot;
-            ++active_experts;
-        }
-    }
-
-    const int64_t single_expert_elements = static_cast<int64_t>(H) * Hp;
-    const int64_t max_udma_elements =
-        kUdmaMaxTransferBytes / sizeof(bfloat16_t);
-    const int64_t tasks_per_expert =
-        (single_expert_elements + max_udma_elements - 1) / max_udma_elements;
-    const int64_t total_tasks = active_experts * tasks_per_expert;
-
-    for (int64_t task = block; task < total_tasks; ++task) {
-        const int64_t compact_slot = task / tasks_per_expert;
-        const int64_t chunk = task % tasks_per_expert;
-        const int64_t expert = expert_tab[compact_slot];
-        const int64_t slot = slot_tab[compact_slot];
-        const int64_t owner = expert / epn;
-        const int64_t local_expert = expert % epn;
-        const int64_t inner_offset = chunk * max_udma_elements;
-        const int64_t source =
-            local_expert * single_expert_elements + inner_offset;
-        const int64_t destination =
-            slot * single_expert_elements + inner_offset;
-        const int64_t current_elements =
-            (inner_offset + max_udma_elements <= single_expert_elements)
-            ? max_udma_elements
-            : single_expert_elements - inner_offset;
-
-        if (owner == my_rank) {
-            // UDMA does not support self operations.
-            UdmaCopyLocalExpertChunk(
-                prefetch_ptr + destination,
-                remote_expert_ptr + source,
-                static_cast<uint32_t>(current_elements),
-                ub);
-        } else {
-            aclshmemx_udma_get_nbi(
-                prefetch_ptr + destination,
-                remote_expert_ptr + source,
-                wqe_scratch,
-                static_cast<uint32_t>(current_elements),
-                owner,
-                EVENT_ID0);
-            aclshmemx_udma_quiet(owner);
-        }
-    }
-    aclshmem_quiet();
+    PrefetchUdma(sources, slots, requests, experts, hidden * hidden_prime, num_slots);
+#endif
 }
+#endif
 
 extern "C" ASCEND_MOONEP_EXPORT void prefetch_weight_kernel_udma_do(
     void* stream,
@@ -191,6 +253,7 @@ extern "C" ASCEND_MOONEP_EXPORT void prefetch_weight_kernel_udma_do(
     int64_t num_slots,
     int64_t block_dim)
 {
+#if defined(ASCEND_MOONEP_UDMA) && ASCEND_MOONEP_UDMA == 1
     prefetch_weight_kernel_udma<<<block_dim, nullptr, stream>>>(
         remote_expert,
         prefetch_buffers,
@@ -199,23 +262,8 @@ extern "C" ASCEND_MOONEP_EXPORT void prefetch_weight_kernel_udma_do(
         hidden,
         hidden_prime,
         num_slots);
-}
-
 #else
-
-extern "C" ASCEND_MOONEP_EXPORT void prefetch_weight_kernel_udma_do(
-    void* stream,
-    uint8_t* remote_expert,
-    uint8_t* prefetch_buffers,
-    uint8_t* experts_to_copy,
-    int64_t num_experts,
-    int64_t hidden,
-    int64_t hidden_prime,
-    int64_t num_slots,
-    int64_t block_dim)
-{
-    // The Python policy never selects UDMA on non-Ascend950 devices. Keep a
-    // defensive MTE fallback so the shared host extension has one stable ABI.
+    // Retain the original fallback when built without UDMA.
     prefetch_weight_kernel_do(
         stream,
         remote_expert,
@@ -226,6 +274,5 @@ extern "C" ASCEND_MOONEP_EXPORT void prefetch_weight_kernel_udma_do(
         hidden_prime,
         num_slots,
         block_dim);
-}
-
 #endif
+}

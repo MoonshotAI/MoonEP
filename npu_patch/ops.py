@@ -12,6 +12,7 @@ import torch
 
 from .kernel_op import KernelOp
 from .launchers import (
+    _resolve_use_udma,
     launch_combine_op,
     launch_dispatch_op,
     launch_dispatch_profile_op,
@@ -106,7 +107,7 @@ class PlanningOp(KernelOp):
         if ctx.get('_planning_timing_enabled', False):
             from .planning import begin_base_planning_timing
             begin_base_planning_timing(ctx, plan)
-        fused = server_dedup and ctx['_combine_use_udma']
+        fused = server_dedup and _resolve_use_udma('combine', ctx.get('_combine_use_udma'))
         fused_timing = None
         if fused:
             from .planning import begin_fused_combine_plan
@@ -133,6 +134,7 @@ class PlanningOp(KernelOp):
             server_dedup,
             combine_workspace=ctx['combine_workspace'] if fused else None,
             hidden_size=int(ctx['H']) if fused else 0,
+            use_udma=False if server_dedup else ctx.get('_dispatch_use_udma'),
         )
         # One planning kernel produces routing AND combine tables. This only
         # attaches its output/event; it does not launch a second kernel.
@@ -154,7 +156,7 @@ class DispatchOp(KernelOp):
         (dest = aclshmem_ptr(ctx['hidden_buf'].data_ptr(), drank) + loff*H*2),
         writes weights into ctx['weights_buf'] (remote rank's symmetric chunk).
       - build_dedup_map True only right after fresh planning.
-      - MTE launch width follows self.num_sms; UDMA keeps its fixed schedule.
+      - self.num_sms limits rank worker count; profile has a fixed 32-row ABI.
       - shmem_instance_id: shmem runtime instance to operate on (default 0; the
         shmem Python API currently supports a single instance).
     v1 degrade: host put segment scatter per plan.dst ranges.
@@ -224,14 +226,15 @@ class CombineOp(KernelOp):
       - optional weight gather from ``ctx['weights_buf']`` into user-facing
         output_sk [S, K] fp32
       - launcher selects native / legacy-rank UDMA / server-dedup UDMA
-        from the Buffer transport and the plan's dedup mode
-      - MTE launch width follows self.num_sms; UDMA keeps its fixed schedule
+        from the Buffer's effective backend and the plan's dedup mode
+      - self.num_sms bounds MTE and rank URMA work; server URMA uses its own schedule
     """
 
     def compute(self, ctx, output_sh, plan, output_sk=None,
                 shmem_instance_id: int = 0):
         server_dedup = plan.dedup_mode == "server"
-        if server_dedup and ctx['_combine_use_udma']:
+        use_udma = _resolve_use_udma('combine', ctx.get('_combine_use_udma'))
+        if server_dedup and use_udma:
             from .combine import launch_combine_prepared
             if plan.combine_execution_plan is None:
                 raise ValueError('UDMA combine requires PlanningOp to generate its execution plan first')
@@ -244,7 +247,7 @@ class CombineOp(KernelOp):
         launch_combine_op(
             ctx["hidden_buf"],
             weight_buf,
-            ctx["combine_sync_buffer"],
+            ctx.get("combine_sync_buffer"),
             plan.dst,
             plan.dup_groups,
             plan.dup_loffs,
@@ -257,7 +260,7 @@ class CombineOp(KernelOp):
             int(ctx["R"]),
             int(ctx["rank"]),
             num_sms=self.num_sms,
-            use_udma=ctx.get('_combine_use_udma'),
+            use_udma=use_udma,
         )
 
 
@@ -273,7 +276,7 @@ class PrefetchOp(KernelOp):
     compute_from_ptrs(ctx, source_ptrs, weight_slots, experts_to_copy):
       - setup-prepared ordinary BF16 sources via INT64 [E/R] addresses
       - symmetric BF16 [B,M,N] slots and shared INT32 [R,B] plan
-      - launcher selects MTE/URMA from the prefetch environment flag.
+      - launcher selects MTE/URMA from the Buffer's effective backend.
     """
 
     def compute(self, ctx, weight_home, weight_slots, experts_to_copy,
@@ -300,6 +303,7 @@ class PrefetchOp(KernelOp):
             weight_slots,
             experts_to_copy,
             self.num_sms,
+            use_udma=ctx.get('_prefetch_use_udma'),
         )
 
     def compute_from_ptrs(self, ctx, source_ptrs, weight_slots, experts_to_copy):
@@ -320,7 +324,8 @@ class PrefetchOp(KernelOp):
             ),
         )
         return launch_prefetch_from_ptrs(
-            source_ptrs, weight_slots, experts_to_copy, local_experts, num_sms=self.num_sms)
+            source_ptrs, weight_slots, experts_to_copy, local_experts, num_sms=self.num_sms,
+            use_udma=ctx.get('_prefetch_use_udma'))
 
 
 class GradReduceOp(KernelOp):
@@ -351,8 +356,8 @@ class GradReduceOp(KernelOp):
       - targets are ordinary local contiguous FP32 [H,H'] matrices, disjoint,
         address-stable and kept alive by the caller until completion.
       - only the [B,H,H'] source bank must be symmetric. MTE is ordered.
-        Canonical UDMA uses the fused atomic-add kernel with unspecified
-        accumulation order and setup-owned ctx['_grad_reduce_target_workspace'].
+        Canonical UDMA consumes contributions in (source rank, slot) order
+        using setup-owned ctx['_grad_reduce_target_workspace'].
         Like dense, targets fuse the AIV WORLD barrier and valid-slot clear.
         The caller must publish all ranks' input slots before submission.
     """
@@ -406,6 +411,7 @@ class GradReduceOp(KernelOp):
             meta_stride=0,
             barrier_off=0,
             grid_sync_bar=None,
+            use_udma=ctx.get('_grad_reduce_use_udma'),
         )
 
     def compute_targets(self, ctx, target_ptrs, reduce_buffer, experts_to_copy,
@@ -428,8 +434,8 @@ class GradReduceOp(KernelOp):
             scalars=(("rank", rank), ("num_sms", num_sms),
                      ("shmem_instance_id", shmem_instance_id)),
         )
-        workspace = ctx.get('_grad_reduce_target_workspace')
-        launch_args = {} if workspace is None else {'udma_workspace': workspace}
         launch_grad_reduce_targets(
             target_ptrs, reduce_buffer, experts_to_copy,
-            rank=int(rank), num_sms=int(num_sms), **launch_args)
+            rank=int(rank), num_sms=int(num_sms),
+            udma_workspace=ctx.get('_grad_reduce_target_workspace'),
+            use_udma=ctx.get('_grad_reduce_use_udma'))

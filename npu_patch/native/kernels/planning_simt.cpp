@@ -4,8 +4,8 @@
 // This is the SIMT-family backend of the planning kernel. Everything shared
 // with the non-SIMT (A2/A3) backend lives in planning_common.h; this file
 // keeps only the SIMT-specific pieces: the *Simt / *Reg kernels, the
-// orchestration helpers whose bodies diverge from A2/A3, and the
-// planning_kernel / planning_kernel_do entry points.
+// orchestration helpers whose bodies diverge from A2/A3, and the ordinary and
+// Rank URMA planning entry points.
 //
 // Selected at build time by native/CMakeLists.txt (ASCEND_MOONEP_SIMT). It and
 // planning_aicore.cpp are never compiled into the same target, so both export
@@ -356,6 +356,7 @@ ConvertGroupPrefixToExpertOffsetsSimt(
     asc_syncthreads();
 }
 
+template <int32_t GroupFields>
 __simt_vf__ __launch_bounds__(kSourceDupSimtMaxThreads) inline void DedupRouteTileSimt(
     __ubuf__ int32_t* dst,
     __ubuf__ int32_t* token_groups,
@@ -365,6 +366,7 @@ __simt_vf__ __launch_bounds__(kSourceDupSimtMaxThreads) inline void DedupRouteTi
     __ubuf__ int32_t* tile_counts,
     int32_t tile_tokens,
     int32_t topk,
+    int32_t groups_per_token,
     int32_t max_tokens_per_rank) {
     const int32_t token = static_cast<int32_t>(threadIdx.x);
     if (token >= tile_tokens) {
@@ -372,7 +374,7 @@ __simt_vf__ __launch_bounds__(kSourceDupSimtMaxThreads) inline void DedupRouteTi
     }
 
     const int32_t route_base = token * topk;
-    const int32_t group_base = token * (topk / 2) * 4;
+    const int32_t group_base = token * groups_per_token * GroupFields;
     const int32_t loff_base = token * topk;
     int32_t group_count = 0;
     int32_t loff_count = 0;
@@ -400,11 +402,13 @@ __simt_vf__ __launch_bounds__(kSourceDupSimtMaxThreads) inline void DedupRouteTi
         }
 
         if (duplicate_count > 0) {
-            const int32_t group_pos = group_base + group_count * 4;
+            const int32_t group_pos = group_base + group_count * GroupFields;
             token_groups[group_pos] = dest;
             token_groups[group_pos + 1] = raw - dest_base;
             token_groups[group_pos + 2] = loff_base + group_loff_start;
-            token_groups[group_pos + 3] = duplicate_count;
+            if constexpr (GroupFields == 4) {
+                token_groups[group_pos + 3] = duplicate_count;
+            }
             asc_atomic_add(tile_counts + dest * 2, 1);
             asc_atomic_add(tile_counts + dest * 2 + 1, duplicate_count);
             ++group_count;
@@ -415,6 +419,7 @@ __simt_vf__ __launch_bounds__(kSourceDupSimtMaxThreads) inline void DedupRouteTi
     token_loff_counts[token] = loff_count;
 }
 
+template <int32_t GroupFields>
 __simt_vf__ __launch_bounds__(kSourceDupSimtMaxThreads) inline void CompactRouteTileSimt(
     __ubuf__ int32_t* token_groups,
     __ubuf__ int32_t* token_loffs,
@@ -425,7 +430,8 @@ __simt_vf__ __launch_bounds__(kSourceDupSimtMaxThreads) inline void CompactRoute
     __ubuf__ int32_t* compact_groups,
     __ubuf__ int32_t* compact_loffs,
     int32_t tile_tokens,
-    int32_t topk) {
+    int32_t topk,
+    int32_t groups_per_token) {
     const int32_t token = static_cast<int32_t>(threadIdx.x);
     if (token >= tile_tokens) {
         return;
@@ -433,13 +439,13 @@ __simt_vf__ __launch_bounds__(kSourceDupSimtMaxThreads) inline void CompactRoute
 
     const int32_t group_count = token_group_counts[token];
     const int32_t loff_count = token_loff_counts[token];
-    const int32_t source_group_base = token * (topk / 2) * 4;
+    const int32_t source_group_base = token * groups_per_token * GroupFields;
     const int32_t source_loff_base = token * topk;
     const int32_t compact_group_base = token_group_prefix[token] * 3;
     const int32_t compact_loff_base = token_loff_prefix[token];
 
     for (int32_t group = 0; group < group_count; ++group) {
-        const int32_t source_group_pos = source_group_base + group * 4;
+        const int32_t source_group_pos = source_group_base + group * GroupFields;
         const int32_t compact_group_pos = compact_group_base + group * 3;
         const int32_t source_loff_start = token_groups[source_group_pos + 2];
         compact_groups[compact_group_pos] = token_groups[source_group_pos];
@@ -657,12 +663,51 @@ BuildSourceDupCorePrefixesSimt(
     }
 }
 
+template <typename BoundaryPtr>
+__simt_callee__ inline void StripeRankPlacement(
+    BoundaryPtr boundaries, int32_t rank_count, int32_t min_rows,
+    int32_t& ordinal, int32_t& rank, int32_t& previous) {
+    constexpr int32_t width = ascend_moonep::kMoonEPDispatchRanksPerServer;
+    // Partial domains still use the Rank URMA layout, never an eight-peer stripe.
+    if (rank_count % width != 0) {
+        return;
+    }
+    const int32_t first = rank / width * width;
+    const int32_t last = first + width - 1;
+    const int32_t begin = first == 0 ? 0 : boundaries[first - 1];
+    const int32_t end = boundaries[last];
+    const int32_t count = end - begin;
+    constexpr int32_t lanes = 64;
+    if (count <= lanes || count < min_rows ||
+        (previous == begin && boundaries[rank] == end)) {
+        return;
+    }
+
+    // Interleave source ordinals within this server without changing the
+    // destination server or the number of slots assigned to each rank.
+    const int32_t relative = ordinal - begin;
+    const int32_t lane = relative % lanes;
+    const int32_t remainder = count % lanes;
+    ordinal = begin + lane * (count / lanes) + (lane < remainder ? lane : remainder) + relative / lanes;
+    int32_t low = first;
+    int32_t high = last;
+    while (low < high) {
+        const int32_t middle = low + (high - low) / 2;
+        if (ordinal < boundaries[middle]) {
+            high = middle;
+        } else {
+            low = middle + 1;
+        }
+    }
+    rank = low;
+    previous = rank == first ? begin : boundaries[rank - 1];
+}
+
+template <bool RankUrma>
 __simt_vf__ __launch_bounds__(kDstSimtMaxThreads) inline void BuildDstTileSimt(
     __ubuf__ int32_t* workspace,
     int32_t context_offset,
-    int32_t tile_base,
     int32_t tile_len) {
-    (void)tile_base;
     const int32_t thread = static_cast<int32_t>(threadIdx.x);
     __ubuf__ int32_t* context = workspace + context_offset;
     __ubuf__ int32_t* topk_tile = workspace + context[kDstSimtTopkOffset];
@@ -712,7 +757,7 @@ __simt_vf__ __launch_bounds__(kDstSimtMaxThreads) inline void BuildDstTileSimt(
 
         const int32_t prior_chunk_count =
             chunk == 0 ? 0 : chunk_prefix[(chunk - 1) * hist_stride + expert];
-        const int32_t global_ordinal =
+        int32_t global_ordinal =
             ordinal_base[expert] + prior_chunk_count + rank_in_chunk;
 
         int32_t dst_rank = rank_count - 1;
@@ -725,6 +770,10 @@ __simt_vf__ __launch_bounds__(kDstSimtMaxThreads) inline void BuildDstTileSimt(
             }
             previous_boundary = current_boundary;
         }
+        if constexpr (RankUrma) {
+            StripeRankPlacement(alloc_cumsum + expert * rank_count, rank_count, max_tokens_per_rank / 4,
+                                global_ordinal, dst_rank, previous_boundary);
+        }
         const int32_t dst_base = expert_offsets[dst_rank * expert_count + expert];
         dst_tile[route] = dst_rank * max_tokens_per_rank + dst_base +
             (global_ordinal - previous_boundary);
@@ -732,6 +781,7 @@ __simt_vf__ __launch_bounds__(kDstSimtMaxThreads) inline void BuildDstTileSimt(
     asc_syncthreads();
 }
 
+template <bool RankUrma>
 __simt_vf__ __launch_bounds__(kDstSimtMaxThreads) inline void BuildDstTileFromGmSimt(
     __ubuf__ int32_t* topk_tile,
     __ubuf__ int32_t* expert_ordinal,
@@ -759,7 +809,7 @@ __simt_vf__ __launch_bounds__(kDstSimtMaxThreads) inline void BuildDstTileFromGm
     for (int32_t route = thread; route < tile_len;
          route += kDstSimtMaxThreads) {
         const int32_t expert = topk_tile[route];
-        const int32_t global_ordinal = dst_tile[route];
+        int32_t global_ordinal = dst_tile[route];
         const int32_t cumsum_base = expert * rank_count;
 
         int32_t low = 0;
@@ -773,10 +823,14 @@ __simt_vf__ __launch_bounds__(kDstSimtMaxThreads) inline void BuildDstTileFromGm
             }
         }
 
-        const int32_t dst_rank = low < rank_count ? low : rank_count - 1;
-        const int32_t previous_boundary = dst_rank == 0
+        int32_t dst_rank = low < rank_count ? low : rank_count - 1;
+        int32_t previous_boundary = dst_rank == 0
             ? 0
             : alloc_cumsum[cumsum_base + dst_rank - 1];
+        if constexpr (RankUrma) {
+            StripeRankPlacement(alloc_cumsum + cumsum_base, rank_count, max_tokens_per_rank / 4,
+                                global_ordinal, dst_rank, previous_boundary);
+        }
         const int32_t dst_base =
             expert_offsets[dst_rank * expert_count + expert];
         dst_tile[route] = dst_rank * max_tokens_per_rank + dst_base +
@@ -785,18 +839,14 @@ __simt_vf__ __launch_bounds__(kDstSimtMaxThreads) inline void BuildDstTileFromGm
     asc_syncthreads();
 }
 
-// Partition by 32-byte data blocks so concurrent cores never update different
-// parts of the same GM block. Only the final owner may issue a short tail.
+// Both callers provide a nonempty inbox: the native ABI checks R > 0, and the
+// per-core caller skips empty rank partitions before waiting here.
 __aicore__ inline void WaitForSourceDupInbox(
     AscendC::GlobalTensor<int32_t>& local_shmem_gm,
     AscendC::LocalTensor<int32_t>& inbox_ub,
     AscendC::LocalTensor<int32_t>& result_ub,
     int32_t inbox_offset,
     int32_t slot_count) {
-    if (slot_count <= 0) {
-        return;
-    }
-
     const int32_t inbox_elems = slot_count * kSourceDupInboxSlotElems;
     AscendC::DataCopyExtParams copy_params(
         1,
@@ -1100,8 +1150,38 @@ __aicore__ inline void BuildSourceDupCorePrefixes(
 }
 
 
+__aicore__ inline void StoreRankDstTile(
+    AscendC::GlobalTensor<int32_t>& dst_gm,
+    AscendC::LocalTensor<int32_t>& dst_ub,
+    int32_t route_base,
+    int32_t route_count,
+    bool use_mte_store,
+    const AscendC::DataCopyExtParams& copy_params) {
+    if (use_mte_store) {
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+        AscendC::DataCopyPad(dst_gm[route_base], dst_ub, copy_params);
+        return;
+    }
+
+    // A contiguous output view can start within a GM data block. Keep the
+    // checked native ABI accepting such views, without overlapping MTE3
+    // stores from different cores at their logically aligned boundaries.
+    AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+    for (int32_t i = 0; i < route_count; ++i) {
+        AscendC::WriteGmByPassDCache<int32_t>(
+            dst_gm.GetPhyAddr(route_base + i), dst_ub.GetValue(i));
+    }
+}
+
+// Pass the raw record format through the shared tile iterator without an A3 ABI change.
+template <bool RankUrma>
+struct SimtSourceDupConfig : SourceDupConfig {};
+
+template <bool RankUrma>
 __aicore__ inline void ProcessSourceDupTile(
-    const SourceDupConfig& config,
+    const SimtSourceDupConfig<RankUrma>& config,
     const SourceDupPartition& partition,
     const SourceDupUbLayout& ub_layout,
     const SourceDupWorkspaceLayout& workspace_layout,
@@ -1151,6 +1231,7 @@ __aicore__ inline void ProcessSourceDupTile(
             static_cast<uint32_t>(ub_layout.pack_hist_offset));
     const int32_t tile_tokens = IntMin(config.tokens_per_tile, partition.token_end - token_base);
     const int32_t tile_routes = tile_tokens * config.topk;
+    const int32_t groups_per_token = ub_layout.raw_groups_per_token;
     AscendC::Duplicate(tile_count_ub, static_cast<int32_t>(0), ub_layout.tile_count_row_elems);
     AscendC::PipeBarrier<PIPE_V>();
 
@@ -1170,7 +1251,8 @@ __aicore__ inline void ProcessSourceDupTile(
     AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
     const uint32_t simt_thread_count = static_cast<uint32_t>(
         ((tile_tokens + 31) / 32) * 32);
-    asc_vf_call<DedupRouteTileSimt>(
+    constexpr int32_t group_fields = RankUrma ? 3 : 4;
+    asc_vf_call<DedupRouteTileSimt<group_fields>>(
         dim3(simt_thread_count),
         (__ubuf__ int32_t*)dst_ub.GetPhyAddr(),
         (__ubuf__ int32_t*)raw_group_ub.GetPhyAddr(),
@@ -1180,6 +1262,7 @@ __aicore__ inline void ProcessSourceDupTile(
         (__ubuf__ int32_t*)tile_count_ub.GetPhyAddr(),
         tile_tokens,
         config.topk,
+        groups_per_token,
         config.max_tokens_per_rank);
     AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
     AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
@@ -1200,7 +1283,7 @@ __aicore__ inline void ProcessSourceDupTile(
     if (tile_has_duplicates) {
         AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
-        asc_vf_call<CompactRouteTileSimt>(
+        asc_vf_call<CompactRouteTileSimt<group_fields>>(
             dim3(simt_thread_count),
             (__ubuf__ int32_t*)raw_group_ub.GetPhyAddr(),
             (__ubuf__ int32_t*)raw_loff_ub.GetPhyAddr(),
@@ -1211,23 +1294,19 @@ __aicore__ inline void ProcessSourceDupTile(
             (__ubuf__ int32_t*)group_send_ub.GetPhyAddr(),
             (__ubuf__ int32_t*)compact_loff_ub.GetPhyAddr(),
             tile_tokens,
-            config.topk);
+            config.topk,
+            groups_per_token);
         AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
     }
     if (tile_has_duplicates) {
-        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-        AscendC::DataCopyExtParams dst_copy_params(
-            1,
-            static_cast<uint32_t>(tile_routes * kInt32Bytes),
-            0,
-            0,
-            0);
-        AscendC::DataCopyPad(
-            dst_gm[token_base * config.topk],
+        StoreRankDstTile(
+            dst_gm,
             dst_ub,
-            dst_copy_params);
+            token_base * config.topk,
+            tile_routes,
+            !RankUrma || reinterpret_cast<uint64_t>(dst_gm.GetPhyAddr(0)) % 32 == 0,
+            copy_params);
     }
     int32_t group_tile_prefix = 0;
     int32_t loff_tile_prefix = 0;
@@ -1566,9 +1645,31 @@ __aicore__ inline void PublishSourceDupPayloads(
         payload_done_flag_off);
 }
 
-}  // namespace
+__aicore__ inline SourceDupPartition MakeRankSourceDupPartition(
+    const SourceDupConfig& config) {
+    // Partition whole tokens without letting neighboring cores write the same
+    // 32-byte dst block. A block contains eight int32 routes: the unit is
+    // 8 / gcd(8, K) tokens, not a fixed K or a fixed eight-token stride.
+    const int32_t topk = config.topk;
+    const int32_t unit = topk % 8 == 0 ? 1 : topk % 4 == 0 ? 2 : topk % 2 == 0 ? 4 : 8;
+    const int32_t units = (config.token_count + unit - 1) / unit;
+    const int32_t units_per_core = units / config.core_num;
+    const int32_t extra_cores = units % config.core_num;
+    const int32_t unit_begin = config.core_idx * units_per_core +
+        IntMin(config.core_idx, extra_cores);
+    const int32_t units_assigned = units_per_core + (config.core_idx < extra_cores ? 1 : 0);
+    const int32_t max_tokens = IntMin(
+        config.token_count, ((units + config.core_num - 1) / config.core_num) * unit);
+    return {
+        IntMin(config.token_count, unit_begin * unit),
+        IntMin(config.token_count, (unit_begin + units_assigned) * unit),
+        max_tokens,
+        (max_tokens + config.tokens_per_tile - 1) / config.tokens_per_tile,
+    };
+}
 
-extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void planning_kernel(
+template <bool RankUrma>
+__forceinline__ __aicore__ void PlanningKernelImpl(
     GM_ADDR topk_idx,
     GM_ADDR symmetric_buffer,
     GM_ADDR dst,
@@ -1587,10 +1688,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void planning_ker
     GM_ADDR core_expert_counts,
     GM_ADDR dup_workspace,
     GM_ADDR dup_key_workspace,
-    ascend_moonep::PlanningTilingData tiling,
-    uint64_t ffts_addr) {
-    (void)ffts_addr;
-
+    ascend_moonep::PlanningTilingData tiling) {
     const int32_t core_idx = get_block_idx() * get_subblockdim() + get_subblockid();
     const int32_t core_num = get_block_num() * get_subblockdim();
 
@@ -1621,9 +1719,21 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void planning_ker
     const int32_t owner_reduce_tile_elems =
         static_cast<int32_t>(tiling.owner_reduce_tile_elems);
     const int32_t route_core_num = IntMin(core_num, kMaxPlanningCores);
-    const int32_t items_per_core = (N + route_core_num - 1) / route_core_num;
-    const int32_t begin = core_idx * items_per_core;
-    const int32_t end = IntMin(begin + items_per_core, N);
+    const bool use_mte_store = !RankUrma || reinterpret_cast<uint64_t>(dst) % 32 == 0;
+    const SimtSourceDupConfig<RankUrma> source_dup_config{{
+        rank, R, S, K, NvS, core_idx, core_num, source_dup_tokens_per_tile}};
+    SourceDupPartition source_dup_partition{};
+    int32_t begin, end;
+    if constexpr (RankUrma) {
+        source_dup_partition = MakeRankSourceDupPartition(source_dup_config);
+        begin = source_dup_partition.token_begin * K;
+        end = source_dup_partition.token_end * K;
+    } else {
+        InitSourceDupPartition(source_dup_config, source_dup_partition);
+        const int32_t items_per_core = (N + route_core_num - 1) / route_core_num;
+        begin = core_idx * items_per_core;
+        end = IntMin(begin + items_per_core, N);
+    }
     AscendC::GlobalTensor<int32_t> topk_gm;
     AscendC::GlobalTensor<int32_t> tpe_gm;
     AscendC::GlobalTensor<int32_t> dst_gm;
@@ -2725,16 +2835,9 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void planning_ker
                     const int32_t hist_elems =
                         chunk_count * dst_layout.simt_hist_stride;
 
-                    for (int32_t clear_base = 0; clear_base < hist_elems;
-                         clear_base += kMaxDuplicateInt32Elems) {
-                        const int32_t clear_len = IntMin(
-                            kMaxDuplicateInt32Elems,
-                            hist_elems - clear_base);
-                        AscendC::Duplicate(
-                            dst_simt_hist_ub[clear_base],
-                            static_cast<int32_t>(0),
-                            clear_len);
-                    }
+                    // InitDstUbLayout already proved the entire histogram
+                    // fits UB, so a single Duplicate can clear this tile.
+                    AscendC::Duplicate(dst_simt_hist_ub, static_cast<int32_t>(0), hist_elems);
                     AscendC::PipeBarrier<PIPE_V>();
 
                     AscendC::DataCopyExtParams copy_params(
@@ -2753,11 +2856,10 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void planning_ker
                     AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
                     AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
 
-                    asc_vf_call<BuildDstTileSimt>(
+                    asc_vf_call<BuildDstTileSimt<RankUrma>>(
                         dim3(static_cast<uint32_t>(kDstSimtMaxThreads)),
                         (__ubuf__ int32_t*)work_ub.GetPhyAddr(),
                         dst_layout.context_offset / kInt32Bytes,
-                        base,
                         len);
                     AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID1);
                     AscendC::PipeBarrier<PIPE_V>();
@@ -2771,12 +2873,12 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void planning_ker
                         expert_ordinal_ub,
                         dst_simt_hist_ub[total_row],
                         E);
-                    AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-
-                    AscendC::DataCopyPad(
-                        dst_gm[base],
+                    StoreRankDstTile(
+                        dst_gm,
                         dst_tile_ub,
+                        base,
+                        len,
+                        use_mte_store,
                         copy_params);
                     AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
                     AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
@@ -2818,7 +2920,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void planning_ker
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
 
-                asc_vf_call<BuildDstTileFromGmSimt>(
+                asc_vf_call<BuildDstTileFromGmSimt<RankUrma>>(
                     dim3(static_cast<uint32_t>(kDstSimtMaxThreads)),
                     (__ubuf__ int32_t*)dst_gm_simt_topk_ub.GetPhyAddr(),
                     (__ubuf__ int32_t*)expert_ordinal_ub.GetPhyAddr(),
@@ -2829,12 +2931,12 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void planning_ker
                     R,
                     E,
                     NvS);
-                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-
-                AscendC::DataCopyPad(
-                    dst_gm[base],
+                StoreRankDstTile(
+                    dst_gm,
                     dst_tile_ub,
+                    base,
+                    len,
+                    use_mte_store,
                     copy_params);
                 AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
@@ -2843,36 +2945,18 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void planning_ker
     }
     AscendC::PipeBarrier<PIPE_ALL>();
 
-    // Source-dup immediately reads back dst through MTE2. In the aligned
-    // partition case each core consumes only the slice it produced, so a DDR
-    // visibility barrier is sufficient and avoids an unnecessary grid sync.
+    // Only the URMA partition always assigns dst and source-dup to the same core.
     AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
-
-    // When tokens divide evenly across cores, dst production and source-dup
-    // consumption use the same per-core route interval. Each core can consume
-    // its own completed dst slice immediately; uneven partitions retain the
-    // grid barrier because their route and token boundaries may differ.
-    const bool source_dup_is_core_local = (S % core_num) == 0;
-    if (!source_dup_is_core_local) {
+    if (!RankUrma && S % core_num != 0) {
         AscendC::SyncAll<true>();
     }
+
     // Source-side duplicate stages use one shared layout. Cross-core and
     // cross-rank synchronization remains explicit between the phase calls.
     {
-        const SourceDupConfig source_dup_config{
-            rank,
-            R,
-            S,
-            K,
-            NvS,
-            core_idx,
-            core_num,
-            source_dup_tokens_per_tile};
-        SourceDupPartition source_dup_partition{};
         SourceDupUbLayout source_dup_ub_layout{};
         SourceDupWorkspaceLayout source_dup_workspace_layout{};
-        InitSourceDupPartition(source_dup_config, source_dup_partition);
-        InitSourceDupUbLayout(source_dup_config, source_dup_ub_layout);
+        InitSourceDupUbLayout<RankUrma>(source_dup_config, source_dup_ub_layout);
         InitSourceDupWorkspaceLayout(
             source_dup_config,
             source_dup_partition,
@@ -2972,7 +3056,66 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void planning_ker
         aclshmemx_mte_quiet();
         aclshmemx_barrier_all_vec();
     }
+}
 
+}  // namespace
+
+extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void planning_kernel(
+    GM_ADDR topk_idx,
+    GM_ADDR symmetric_buffer,
+    GM_ADDR dst,
+    GM_ADDR cu_seqlens,
+    GM_ADDR experts_to_copy,
+    GM_ADDR dup_groups,
+    GM_ADDR dup_loffs,
+    GM_ADDR dup_counts,
+    GM_ADDR tpe_all,
+    GM_ADDR tpe_prefix,
+    GM_ADDR balance,
+    GM_ADDR z_tensor,
+    GM_ADDR alloc_tensor,
+    GM_ADDR alloc_cumsum,
+    GM_ADDR expert_offsets,
+    GM_ADDR core_expert_counts,
+    GM_ADDR dup_workspace,
+    GM_ADDR dup_key_workspace,
+    ascend_moonep::PlanningTilingData tiling,
+    uint64_t ffts_addr) {
+    (void)ffts_addr;
+    PlanningKernelImpl<false>(
+        topk_idx, symmetric_buffer, dst, cu_seqlens, experts_to_copy,
+        dup_groups, dup_loffs, dup_counts, tpe_all, tpe_prefix, balance, z_tensor,
+        alloc_tensor, alloc_cumsum, expert_offsets, core_expert_counts,
+        dup_workspace, dup_key_workspace, tiling);
+}
+
+extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void planning_rank_stripe_kernel(
+    GM_ADDR topk_idx,
+    GM_ADDR symmetric_buffer,
+    GM_ADDR dst,
+    GM_ADDR cu_seqlens,
+    GM_ADDR experts_to_copy,
+    GM_ADDR dup_groups,
+    GM_ADDR dup_loffs,
+    GM_ADDR dup_counts,
+    GM_ADDR tpe_all,
+    GM_ADDR tpe_prefix,
+    GM_ADDR balance,
+    GM_ADDR z_tensor,
+    GM_ADDR alloc_tensor,
+    GM_ADDR alloc_cumsum,
+    GM_ADDR expert_offsets,
+    GM_ADDR core_expert_counts,
+    GM_ADDR dup_workspace,
+    GM_ADDR dup_key_workspace,
+    ascend_moonep::PlanningTilingData tiling,
+    uint64_t ffts_addr) {
+    (void)ffts_addr;
+    PlanningKernelImpl<true>(
+        topk_idx, symmetric_buffer, dst, cu_seqlens, experts_to_copy,
+        dup_groups, dup_loffs, dup_counts, tpe_all, tpe_prefix, balance, z_tensor,
+        alloc_tensor, alloc_cumsum, expert_offsets, core_expert_counts,
+        dup_workspace, dup_key_workspace, tiling);
 }
 
 extern "C" ASCEND_MOONEP_EXPORT void planning_kernel_do(
@@ -2998,25 +3141,17 @@ extern "C" ASCEND_MOONEP_EXPORT void planning_kernel_do(
     uint8_t* tiling_host,
     uint64_t ffts_addr) {
     auto* td = reinterpret_cast<ascend_moonep::PlanningTilingData*>(tiling_host);
-    planning_kernel<<<td->block_dim, kPlanningUbSizeBytes, stream>>>(
-        topk_idx,
-        symmetric_buffer,
-        dst,
-        cu_seqlens,
-        experts_to_copy,
-        dup_groups,
-        dup_loffs,
-        dup_counts,
-        tpe_all,
-        tpe_prefix,
-        balance,
-        z_tensor,
-        alloc_tensor,
-        alloc_cumsum,
-        expert_offsets,
-        core_expert_counts,
-        dup_workspace,
-        dup_key_workspace,
-        *td,
-        ffts_addr);
+    if (td->rank_urma) {
+        planning_rank_stripe_kernel<<<td->block_dim, kPlanningUbSizeBytes, stream>>>(
+            topk_idx, symmetric_buffer, dst, cu_seqlens, experts_to_copy,
+            dup_groups, dup_loffs, dup_counts, tpe_all, tpe_prefix, balance, z_tensor,
+            alloc_tensor, alloc_cumsum, expert_offsets, core_expert_counts,
+            dup_workspace, dup_key_workspace, *td, ffts_addr);
+    } else {
+        planning_kernel<<<td->block_dim, kPlanningUbSizeBytes, stream>>>(
+            topk_idx, symmetric_buffer, dst, cu_seqlens, experts_to_copy,
+            dup_groups, dup_loffs, dup_counts, tpe_all, tpe_prefix, balance, z_tensor,
+            alloc_tensor, alloc_cumsum, expert_offsets, core_expert_counts,
+            dup_workspace, dup_key_workspace, *td, ffts_addr);
+    }
 }

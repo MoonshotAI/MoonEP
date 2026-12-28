@@ -150,6 +150,7 @@ def _npu_extension():
         os.path.join("native", "csrc", "barrier.cpp"),
         os.path.join("native", "csrc", "torch_classes.cpp"),
         os.path.join("native", "csrc", "launcher.cpp"),
+        os.path.join("native", "kernels", "rank_urma_schedule.cpp"),
         os.path.join("native", "csrc", "ops", "moonep_combine.cpp"),
         os.path.join("native", "csrc", "ops", "moonep_combine_udma.cpp"),
         os.path.join("native", "csrc", "ops", "moonep_dispatch.cpp"),

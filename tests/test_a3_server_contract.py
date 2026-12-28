@@ -11,6 +11,7 @@ import sys
 import types
 import unittest
 import unittest.mock
+import warnings
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / 'npu_patch'
@@ -97,6 +98,123 @@ def check_buffer(S, H, K, E, R, B, num_sms):
         query.assert_called_once_with(S, K, E, S*K, R, num_sms, server_dedup=True)
         return
     raise AssertionError('Missing workspace query')
+
+
+class BackendSelectionTests(unittest.TestCase):
+    def context(self, *, a5, mode, sms, dispatch, combine, width=None):
+        """Run Buffer setup through op construction with metadata-only allocations."""
+        ns = types.SimpleNamespace
+        native = ns(UDMA_AVAILABLE=a5, MTE_SERVER_DEDUP=True,
+                    SERVER_RANKS_PER_DOMAIN=width or (8 if a5 else 16),
+                    _rank_combine_workspace_bytes=lambda *args: 123)
+        torch = unittest.mock.Mock()
+        torch.npu.current_device.return_value = 0
+        query = unittest.mock.Mock(return_value=(32, 64))
+
+        def allocate(*args):
+            chunk = unittest.mock.MagicMock()
+            chunk._vmm_allocation.size = 128
+            return chunk, None, None
+
+        def op(**kwargs):
+            return ns(_ws_tensor=None, **kwargs)
+
+        with unittest.mock.patch.dict(
+            _policy_namespace, _C=native, torch=torch, os=ns(environ={}), warnings=warnings,
+            _is_ascend950=lambda *_: a5, _num_sms_dedup_from_env=lambda _: 32,
+            _extend_context=lambda *a, **kw: None, planning_workspace_sizes=query,
+            create_vmm_physical=allocate, _op_ws_bytes_from_env=lambda: 0, BARRIER_SLOTS=3,
+            _SERVER_COMBINE_SYNC_BYTES_PER_RANK=1, _SERVER_COMBINE_LOCAL_SYNC_BYTES=1,
+            dispatch_sync_buffer_nbytes=lambda *a, **kw: 64, combine_put_workspace_bytes=lambda *_: 64,
+            PlanningOp=op, DispatchOp=op, CombineOp=op, PrefetchOp=op, GradReduceOp=op,
+            _log_context_buffer_size=lambda _: None, publish_dedup_env=lambda _: None,
+        ):
+            ctx = policy._create_context(32, 256, 8, 64, 16, sms, rank=0, dedup_mode=mode,
+                                         use_udma=False, udma_flags=dict(dispatch=dispatch, combine=combine))
+        self.assertEqual(query.call_args.args[-1], ctx['kernels']['planning'].num_sms)
+        self.assertEqual(query.call_args.kwargs['server_dedup'], mode == 'server')
+        self.assertEqual(query.call_args.kwargs.get('use_udma', False), a5 and dispatch and mode == 'rank')
+        return ctx
+
+    def test_a3_server_falls_back_to_mte_without_urma_resources(self):
+        for width in (8, 16):
+            ctx = self.context(a5=False, mode='server', sms=48, dispatch=True, combine=True, width=width)
+            self.assertEqual(ctx['ranks_per_server'], width)
+            self.assertFalse(ctx['_dispatch_use_udma'] or ctx['_combine_use_udma'])
+            self.assertEqual([ctx['kernels'][k].num_sms for k in ('planning', 'dispatch', 'combine')],
+                             [48, 48, 48])
+            self.assertNotIn('combine_sync_buffer', ctx['vmm_chunks'])
+            self.assertIsNone(ctx['combine_workspace'])
+
+    def test_a5_server_mte_and_urma_budgets(self):
+        for dispatch, combine in ((False, False), (True, False), (False, True), (True, True)):
+            with self.subTest(dispatch=dispatch, combine=combine), self.assertWarns(RuntimeWarning):
+                ctx = self.context(a5=True, mode='server', sms=64, dispatch=dispatch, combine=combine)
+                expected = 32 if dispatch or combine else 56
+                self.assertEqual(ctx['ranks_per_server'], 8)
+                self.assertEqual([ctx['kernels'][k].num_sms for k in ('planning', 'dispatch', 'combine')],
+                                 [expected] * 3)
+                self.assertEqual(ctx['combine_workspace'] is not None, combine)
+                self.assertEqual(ctx['_rank_combine_workspace_bytes'], 0)
+
+    def test_rank_budget_and_placement_follow_actual_backend(self):
+        for dispatch, combine, expected in ((True, True, [32, 64, 64]), (True, False, [32, 64, 56]),
+                                            (False, True, [56, 56, 64])):
+            ctx = self.context(a5=True, mode='rank', sms=64, dispatch=dispatch, combine=combine)
+            self.assertEqual([ctx['kernels'][k].num_sms for k in ('planning', 'dispatch', 'combine')], expected)
+            self.assertNotIn('combine_sync_buffer', ctx['vmm_chunks'])
+            self.assertEqual(ctx['_rank_combine_workspace_bytes'], 123 if combine else 0)
+        for sms in (7, 65):
+            with self.assertRaisesRegex(ValueError, 'Rank URMA'):
+                self.context(a5=True, mode='rank', sms=sms, dispatch=True, combine=True)
+
+
+class LauncherTests(unittest.TestCase):
+    def setUp(self):
+        prefix = '_launcher_contract'
+        modules = {prefix: types.ModuleType(prefix), 'torch': types.SimpleNamespace(Tensor=Tensor, int32='int32'),
+                   'torch_npu': types.ModuleType('torch_npu'),
+                   prefix + '.kernel_op': types.SimpleNamespace(KernelOp=object),
+                   prefix + '._common': types.SimpleNamespace(cross_rank_barrier=None)}
+        patch = unittest.mock.patch.dict(sys.modules, modules)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.mod = load_file(prefix + '.launchers', PACKAGE / 'launchers.py')
+        self.ops = load_file(prefix + '.ops', PACKAGE / 'ops.py')
+        for name in ('_PLANNING', '_DISPATCH', '_COMBINE', '_COMBINE_UDMA'):
+            setattr(self.mod, name, unittest.mock.Mock())
+        self.mod._env_use_udma = unittest.mock.Mock(side_effect=AssertionError('unexpected env lookup'))
+
+    def test_mte_server_op_chain_without_urma_resources(self):
+        plan = make_plan(16)
+        ctx = dict(rank=0, R=plan.R, E=plan.E, B=plan.B, S=plan.N//plan.K, K=plan.K, NvS=plan.NvS,
+                   H=256, planning_workspace=Tensor((256,)), hidden_buf='buf', dispatch_sync_buffer='sync',
+                   _combine_use_udma=False, _dispatch_use_udma=False)
+        op = types.SimpleNamespace(num_sms=48, sym_workspace=lambda: types.SimpleNamespace(addr=1, length=64))
+        self.ops.PlanningOp.compute(op, ctx, Tensor((plan.N,)), Tensor((plan.E,)), Tensor((plan.E+plan.B,)), plan)
+        self.ops.DispatchOp.compute(op, ctx, 'in', None, plan)
+        self.ops.CombineOp.compute(op, ctx, 'out', plan)
+        self.mod._PLANNING.compute_fused.assert_not_called()
+        self.assertEqual(self.mod._PLANNING.compute.call_args.args[-2:], (False, True))
+        self.assertEqual(self.mod._DISPATCH.compute.call_args.args[-3:], (False, 48, True))
+        self.assertEqual(self.mod._COMBINE.compute.call_args.args[2:6],
+                         (plan.dst, plan.dup_groups, plan.dup_loffs, plan.dup_counts))
+        self.assertEqual(self.mod._COMBINE.compute.call_args.args[-2:], (False, 48))
+        self.mod._COMBINE_UDMA.compute.assert_not_called()
+
+    def test_launcher_positional_arguments(self):
+        mod = self.mod
+        args = ('h', None, 'dst', 'groups', 'loffs', 'counts', 'buf', None, 'sync')
+        shape = (32, 256, 8, 16, 0)
+        mod.launch_dispatch_op(*args, *shape, 48, True, False)
+        mod._DISPATCH.compute.assert_called_once_with(*args, *shape, False, 48, True)
+        mod.launch_dispatch_profile_op(*args, 'cycles', *shape, False, True)
+        mod._DISPATCH.compute_profile.assert_called_once_with(*args, 'cycles', *shape, True, False)
+        tables = ('dst', 'groups', 'loffs', 'counts', 'out', None)
+        mod.launch_combine_op('buf', None, 'sync', *tables, *shape, 48, False)
+        mod._COMBINE.compute.assert_called_once_with('buf', None, *tables, *shape, False, 48)
+        mod.launch_combine_op('buf', None, None, *tables, *shape, 64, True)
+        mod._COMBINE_UDMA.compute.assert_called_once_with('buf', None, None, *tables, *shape, 64)
 
 
 class ContractTests(unittest.TestCase):

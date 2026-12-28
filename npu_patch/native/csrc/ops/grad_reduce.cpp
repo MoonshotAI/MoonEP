@@ -7,9 +7,17 @@
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 
 #include "ascend_moonep/kernels/launch.h"
+#include "ascend_moonep/kernels/types.h"
 #include "shmem.h"
 
 namespace ascend_moonep::ops {
+
+int64_t GradReduceWorkspaceElements(int64_t blocks) {
+    if (blocks < 1 || blocks > kGradReduceMaxAivs) {
+        return 0;
+    }
+    return std::min(blocks * kGradReduceElementsPerAiv, kGradReduceMaxElements);
+}
 
 namespace {
 
@@ -113,7 +121,9 @@ void GradReduce(
     CheckInt32(epn, "epn");
     if (use_udma) {
 #if defined(ASCEND_MOONEP_UDMA)
-        torch::Tensor workspace = torch::empty(512 * 1024 * (blocks * 2), expert_grads.options());
+        const int64_t elements = GradReduceWorkspaceElements(blocks);
+        TORCH_CHECK(elements > 0, "UDMA grad_reduce requires 1..64 AIVs");
+        torch::Tensor workspace = torch::empty(elements, expert_grads.options());
         const int ret = moonep_shmem_grad_reduce_udma(
             stream,
             expert_grads.data_ptr(),
@@ -181,27 +191,19 @@ void GradReduceTargets(
     TORCH_CHECK(epn > 0, "epn must be positive");
     CheckInt32(epn, "epn");
 
+    // All ranks publish slots before launch. The kernel joins readers before clearing.
     if (use_udma) {
+#if defined(ASCEND_MOONEP_UDMA)
         TORCH_CHECK(udma_workspace.defined(), "UDMA grad_reduce requires setup-owned workspace");
         CheckNpuContiguous(udma_workspace, "udma_workspace");
         TORCH_CHECK(udma_workspace.scalar_type() == torch::kFloat32 &&
-                        udma_workspace.device() == reduce_buffers.device() &&
-                        ranks <= std::numeric_limits<int64_t>::max() / std::max<int64_t>(slots, 1),
-                    "udma_workspace device/dtype or rank-slot product is invalid");
-        const int64_t regions = std::max<int64_t>(blocks * 2, ranks * slots);
-        constexpr int64_t tile = 512 * 1024;
-        TORCH_CHECK(regions <= std::numeric_limits<int64_t>::max() / (tile * sizeof(float)),
-                    "ordered UDMA workspace byte count exceeds int64");
-        TORCH_CHECK(udma_workspace.numel() >= tile * regions,
-                    "udma_workspace must be local FP32 scratch with at least "
-                    "512*1024*max(blocks*2,ranks*slots) elements on the source device");
-    }
-
-    // The caller publishes all ranks' input slots before this launch.
-    // Completion, the AIV WORLD barrier and slot clear are fused, as in dense.
-    // UDMA scratch remains caller-owned and is allocated during setup.
-    if (use_udma) {
-#if defined(ASCEND_MOONEP_UDMA)
+                        udma_workspace.device() == reduce_buffers.device(),
+                    "udma_workspace device/dtype is invalid");
+        const int64_t elements = GradReduceWorkspaceElements(blocks);
+        TORCH_CHECK(elements > 0, "UDMA grad_reduce requires 1..64 AIVs");
+        TORCH_CHECK(udma_workspace.numel() >= elements,
+                    "udma_workspace must be local FP32 scratch with at least ",
+                    elements, " elements on the source device");
         const int ret = moonep_shmem_grad_reduce_targets_udma(
             stream,
             target_ptrs.data_ptr(),

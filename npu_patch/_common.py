@@ -136,10 +136,10 @@ def validate_server_dispatch_ranks(R: int) -> None:
 
 def dispatch_sync_buffer_nbytes(R: int, *, server_dedup: bool = False) -> int:
     # Region order matches the address computation in the Dispatch UDMA kernel.
-    token_control = R * 16 * 6 * 512 + 16 * 4 * 512
+    token_control = R * 16 * 6 * 512
     if not server_dedup:
         return token_control
-    return (token_control + R * WEIGHT_AGG_REGION_BYTES
+    return (token_control + 16 * 4 * 512 + R * WEIGHT_AGG_REGION_BYTES
             + WEIGHT_AGG_STAGING_AIVS * WEIGHT_AGG_STAGING_BYTES + WEIGHT_AGG_DEBUG_BYTES)
 
 
@@ -167,7 +167,7 @@ def compute_shmem_mem_size(
         hidden_buf  [NvS, H]           bf16 : NvS * H * 2
         weights_buf [NvS]              int32: NvS * 4
         barrier_buf [BARRIER_SLOTS]    int32: BARRIER_SLOTS * 4
-        dispatch_sync_buffer                 : Token control + local Token AIV sync
+        dispatch_sync_buffer                 : Rank Token completion + credit slots
       RMA op workspaces:
         Planning exact communication workspace
         dispatch + combine: 2 * op_ws_bytes
@@ -192,8 +192,7 @@ def compute_shmem_mem_size(
         NvS * H * 2                # hidden_buf (bf16)
         + NvS * 4                  # weights_buf (int32)
         + BARRIER_SLOTS * 4        # barrier_buf (int32)
-        + R * 16 * 6 * 512         # dispatch_sync_buffer Token control region
-        + 16 * 4 * 512             # four-round local sync region for 16 Token AIVs
+        + dispatch_sync_buffer_nbytes(R)
     )
     op_workspaces = planning_symmetric_workspace_nbytes(E, NvS, R) + 2 * op_ws_bytes
     grad_reduce = num_reduce_buffers * B * H * H_prime * _ELEM_SIZE[torch.float32]

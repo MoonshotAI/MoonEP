@@ -117,14 +117,16 @@ def _check_combine_inputs(
     output_sk: torch.Tensor | None,
 ) -> None:
     import torch
-    from .launchers import _env_use_udma
     from .planning import MoonEPCommPlan
     from .api import _validate_plan_layout
 
     if not isinstance(plan, MoonEPCommPlan):
         raise TypeError("plan must be a MoonEPCommPlan")
 
-    use_udma = ctx['_combine_use_udma'] if '_combine_use_udma' in ctx else _env_use_udma("combine")
+    use_udma = ctx.get('_combine_use_udma')
+    if use_udma is None:
+        from .launchers import _env_use_udma
+        use_udma = _env_use_udma('combine')
     # Server dedup consumes the Buffer's symmetric PUT workspace; the legacy
     # rank-level kernel keeps its own rank-local gather workspace in the op.
     server_dedup = plan.dedup_mode == "server"
@@ -132,11 +134,9 @@ def _check_combine_inputs(
         "rank", "R", "E", "B", "S", "H", "K", "NvS", "kernels",
     ]
     if use_udma:
-        required_ctx_keys.extend((
-            "hidden_buf_local", "weights_buf_local", "combine_sync_buffer",
-        ))
+        required_ctx_keys.extend(("hidden_buf_local", "weights_buf_local"))
         if server_dedup:
-            required_ctx_keys.append("combine_workspace")
+            required_ctx_keys.extend(("combine_workspace", "combine_sync_buffer"))
     else:
         required_ctx_keys.extend(("hidden_buf", "weights_buf"))
     missing = [key for key in required_ctx_keys if key not in ctx]
@@ -154,7 +154,7 @@ def _check_combine_inputs(
         raise ValueError(f"Ascend combine requires NvS=S*K, got {NvS} != {S*K}")
     if rank < 0 or rank >= R:
         raise ValueError(f"ctx rank must be in [0, {R}), got {rank}")
-    if K > 16:
+    if K > 16 and (server_dedup or not use_udma):
         raise ValueError("K must be <= 16")
     if use_udma:
         if H % 8 != 0:
@@ -223,15 +223,14 @@ def _check_combine_inputs(
             output_sh.device,
         )
 
-    if use_udma:
-        if server_dedup:
-            _check_tensor(
-                ctx["combine_workspace"],
-                "ctx.combine_workspace",
-                (combine_put_workspace_bytes(NvS, H, plan.R, plan.K),),
-                torch.uint8,
-                output_sh.device,
-            )
+    if use_udma and server_dedup:
+        _check_tensor(
+            ctx["combine_workspace"],
+            "ctx.combine_workspace",
+            (combine_put_workspace_bytes(NvS, H, plan.R, plan.K),),
+            torch.uint8,
+            output_sh.device,
+        )
         sync_buffer = ctx["combine_sync_buffer"]
         if sync_buffer.dtype != torch.uint8 or not sync_buffer.is_contiguous():
             raise ValueError(
@@ -280,9 +279,8 @@ def launch_combine_prepared(ctx, output_sh, plan, execution_plan, output_sk=None
 
     if not isinstance(execution_plan, CombineExecutionPlan):
         raise TypeError('execution_plan must be returned by prepare_combine_plan')
-    from .launchers import _env_use_udma
-    use_udma = ctx['_combine_use_udma'] if '_combine_use_udma' in ctx else _env_use_udma('combine')
-    if not use_udma:
+    from .launchers import _resolve_use_udma
+    if not _resolve_use_udma('combine', ctx.get('_combine_use_udma')):
         raise ValueError('execution plans require UDMA combine')
     execution_plan.validate(ctx, plan)
     stream = torch_npu.npu.current_stream()

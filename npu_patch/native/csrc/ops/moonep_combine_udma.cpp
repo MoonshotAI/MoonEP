@@ -5,6 +5,7 @@
 
 #include "ascend_moonep/kernels/types.h"
 #include "csrc/launcher.h"
+#include "ascend_moonep/kernels/rank_urma_schedule.h"
 
 namespace {
 
@@ -245,20 +246,30 @@ void MoonEPUdmaCombine(
 
 namespace {
 
-// The legacy rank-level combined op mirrors the workspace ABI of the frozen
-// 2802271 kernel: gathered payload for the hidden rows, then one fp32 weight
-// region per source rank, then a bandwidth-diagnostics tail. These constants
-// are intentionally local so the server-dedup PUT layout stays independent.
-constexpr uint64_t kLegacyCombineBandwidthScratchAlign = 64;
-constexpr uint64_t kLegacyCombineBandwidthScratchBytes =
-    uint64_t{32} * 8 * sizeof(int64_t);  // 32 AIVs, 8 int64 counters each
+bool Overlaps(const torch::Tensor& a, const torch::Tensor& b) {
+    const auto ap = reinterpret_cast<uintptr_t>(a.data_ptr());
+    const auto bp = reinterpret_cast<uintptr_t>(b.data_ptr());
+    return ap <= bp ? bp - ap < a.nbytes() : ap - bp < b.nbytes();
+}
 
 }  // namespace
+
+int64_t RankUrmaCombineWorkspaceBytes(int64_t S, int64_t H, int64_t K, int64_t R) {
+    TORCH_CHECK(S > 0 && K > 0 && R > 0, "Rank URMA Combine requires positive S/K/R");
+    TORCH_CHECK(H > 0 && H <= 8192 && H % 8 == 0,
+                "Rank URMA Combine requires H to be a multiple of 8 and <= 8192");
+    constexpr int64_t kMaxEncodedSlot = std::numeric_limits<int32_t>::max();
+    TORCH_CHECK(S <= kMaxEncodedSlot / R / K, "Rank URMA Combine requires R*S*K < 2^31");
+    const int64_t slots = S * K;
+    TORCH_CHECK(slots <= std::numeric_limits<uint32_t>::max() / 3,
+                "S*K is too large for dup_groups indexing");
+    // Encoded slot and H limits bound both terms well below int64_t.
+    return slots * (H * sizeof(c10::BFloat16) + R * sizeof(float));
+}
 
 void MoonEPUdmaCombineLegacy(
     torch::Tensor hidden_nvsh,
     c10::optional<torch::Tensor> route_weights_nvs,
-    torch::Tensor sync_buffer,
     torch::Tensor dst,
     torch::Tensor dup_groups,
     torch::Tensor dup_loffs,
@@ -270,45 +281,20 @@ void MoonEPUdmaCombineLegacy(
     int64_t K,
     int64_t R,
     int64_t rank,
-    torch::Tensor workspace) {
+    torch::Tensor workspace,
+    int64_t num_sms) {
 
     CheckNpuContiguous(hidden_nvsh, "hidden_nvsh");
-    CheckNpuContiguous(sync_buffer, "sync_buffer");
     CheckNpuContiguous(dst, "dst");
     CheckNpuContiguous(dup_groups, "dup_groups");
     CheckNpuContiguous(dup_loffs, "dup_loffs");
     CheckNpuContiguous(dup_counts, "dup_counts");
 
-    TORCH_CHECK(S > 0 && H > 0 && K > 0 && R > 0,
-                "S/H/K/R must be positive");
+    const int64_t required_workspace_bytes = RankUrmaCombineWorkspaceBytes(S, H, K, R);
     TORCH_CHECK(rank >= 0 && rank < R, "rank must be in [0, R)");
-    TORCH_CHECK(K <= 16, "K must be <= 16");
-    constexpr int64_t kMaxGroupWidth = 16;
-    TORCH_CHECK(
-        R == 1 ||
-            (R % 2 == 0 && (R <= kMaxGroupWidth || R % kMaxGroupWidth == 0)),
-        "grouped MoonEP UDMA combine requires R=1, an even R<=16, "
-        "or an R divisible by 16");
-    constexpr int64_t kHiddenUbBytes = 128 * 1024;
-    constexpr int64_t kFullRowDbBytesPerElement = 16;
-    TORCH_CHECK(
-        H <= kHiddenUbBytes / kFullRowDbBytesPerElement,
-        "MoonEP UDMA combine requires H<=8192 so its full-row "
-        "double buffer fits in 128 KiB of UB");
-    TORCH_CHECK(static_cast<uint64_t>(S) <= std::numeric_limits<uint32_t>::max() &&
-                static_cast<uint64_t>(H) <= std::numeric_limits<uint32_t>::max() &&
-                static_cast<uint64_t>(K) <= std::numeric_limits<uint32_t>::max() &&
-                static_cast<uint64_t>(R) <= std::numeric_limits<uint32_t>::max(),
-                "S/H/K/R must fit in uint32 tiling fields");
-    const uint64_t num_output_slots_u64 =
-        static_cast<uint64_t>(S) * static_cast<uint64_t>(K);
-    TORCH_CHECK(num_output_slots_u64 <= std::numeric_limits<uint32_t>::max(),
-                "S*K must fit in uint32");
-    TORCH_CHECK(num_output_slots_u64 <= std::numeric_limits<uint32_t>::max() / 3,
-                "S*K is too large for dup_groups indexing");
-    TORCH_CHECK(static_cast<uint64_t>(R) * num_output_slots_u64 < (1ull << 31),
-                "MoonEP combine requires R*NvS to fit in positive int32 encoding");
-    const int64_t NvS = static_cast<int64_t>(num_output_slots_u64);
+    TORCH_CHECK(SupportsRankUrma(static_cast<uint32_t>(R)),
+                "rank URMA combine requires R<=8, an even R<=16, or a multiple of 8");
+    const int64_t NvS = S * K;
 
     TORCH_CHECK(hidden_nvsh.dim() == 2, "hidden_nvsh must be [NvS, H]");
     TORCH_CHECK(hidden_nvsh.scalar_type() == torch::kBFloat16,
@@ -316,15 +302,6 @@ void MoonEPUdmaCombineLegacy(
     TORCH_CHECK(hidden_nvsh.size(0) == NvS && hidden_nvsh.size(1) == H,
                 "hidden_nvsh shape mismatch");
     CheckSameDevice(dst, hidden_nvsh, "dst");
-    CheckSameDevice(sync_buffer, hidden_nvsh, "sync_buffer");
-    TORCH_CHECK(sync_buffer.scalar_type() == torch::kUInt8,
-                "sync_buffer must be uint8");
-    // The legacy kernel indexes 16x2 512-byte slots per rank; the Buffer's
-    // group grant/done pool is a superset of that.
-    constexpr uint64_t kLegacyGroupSyncBytesPerRank = 16ULL * 2ULL * 512ULL;
-    TORCH_CHECK(static_cast<uint64_t>(sync_buffer.numel()) >=
-                    static_cast<uint64_t>(R) * kLegacyGroupSyncBytesPerRank,
-                "sync_buffer is too small for the rank-level combine");
     CheckSameDevice(dup_groups, hidden_nvsh, "dup_groups");
     CheckSameDevice(dup_loffs, hidden_nvsh, "dup_loffs");
     CheckSameDevice(dup_counts, hidden_nvsh, "dup_counts");
@@ -365,36 +342,20 @@ void MoonEPUdmaCombineLegacy(
     TORCH_CHECK(dup_counts.scalar_type() == torch::kInt32 &&
                 dup_counts.dim() == 1 && dup_counts.size(0) == 2,
                 "dup_counts must be int32 [2]");
-    TORCH_CHECK(H % 8 == 0, "H must be multiple of 8");
-
     CheckNpuContiguous(workspace, "local_workspace");
     CheckSameDevice(workspace, hidden_nvsh, "local_workspace");
     TORCH_CHECK(workspace.scalar_type() == torch::kUInt8,
                 "local_workspace must be uint8");
-    TORCH_CHECK(
-        num_output_slots_u64 <=
-            std::numeric_limits<uint64_t>::max() /
-                static_cast<uint64_t>(H) / sizeof(c10::BFloat16),
-        "MoonEP UDMA combine hidden workspace size overflows uint64_t");
-    const uint64_t hidden_bytes =
-        num_output_slots_u64 * static_cast<uint64_t>(H) * sizeof(c10::BFloat16);
-    const uint64_t weight_regions = static_cast<uint64_t>(R);
-    TORCH_CHECK(
-        num_output_slots_u64 <=
-            std::numeric_limits<uint64_t>::max() / weight_regions / sizeof(float),
-        "MoonEP UDMA combine gathered weight workspace size overflows uint64_t");
-    const uint64_t weight_bytes = weight_regions * num_output_slots_u64 * sizeof(float);
-    const uint64_t bandwidth_offset =
-        (hidden_bytes + weight_bytes + kLegacyCombineBandwidthScratchAlign - 1) &
-        ~(kLegacyCombineBandwidthScratchAlign - 1);
-    const uint64_t required_workspace_bytes =
-        bandwidth_offset + kLegacyCombineBandwidthScratchBytes;
-    const uint64_t local_workspace_bytes =
-        static_cast<uint64_t>(workspace.numel()) *
-        static_cast<uint64_t>(workspace.element_size());
-    TORCH_CHECK(required_workspace_bytes <= local_workspace_bytes,
+    TORCH_CHECK(required_workspace_bytes <= workspace.numel(),
                 "local workspace is too small: need ", required_workspace_bytes,
-                " bytes, got ", local_workspace_bytes, " bytes");
+                " bytes, got ", workspace.numel(), " bytes");
+    for (const auto* input : {&hidden_nvsh, &dst, &dup_groups, &dup_loffs, &dup_counts, &workspace}) {
+        TORCH_CHECK(!Overlaps(output_sh, *input) && (!with_weights || !Overlaps(*output_sk, *input)),
+                    "Rank URMA Combine outputs must not overlap its inputs or workspace");
+    }
+    TORCH_CHECK(!with_weights || (!Overlaps(output_sh, *route_weights_nvs) &&
+                    !Overlaps(*output_sk, *route_weights_nvs) && !Overlaps(output_sh, *output_sk)),
+                "Rank URMA Combine hidden and weight outputs must be disjoint");
 
     const torch::Tensor& route_weights_arg =
         with_weights ? *route_weights_nvs : hidden_nvsh;
@@ -409,16 +370,16 @@ void MoonEPUdmaCombineLegacy(
     tiling.rank = static_cast<uint32_t>(rank);
     tiling.with_weights = with_weights ? 1u : 0u;
     tiling.server_dedup = 0;
+    TORCH_CHECK(num_sms >= RankUrmaGroupWidth(tiling.R) && num_sms <= 64,
+                "Rank URMA Combine requires one group through 64 AIVs");
+    tiling.block_dim = static_cast<uint32_t>(num_sms);
 
     auto* workspace_ptr = static_cast<uint8_t*>(workspace.data_ptr());
-    void* bandwidth_scratch = workspace_ptr + bandwidth_offset;
-
     LaunchMoonEPUdmaCombineLegacyKernel(
-        hidden_nvsh, route_weights_arg, sync_buffer, dst,
+        hidden_nvsh, route_weights_arg, dst,
         dup_groups, dup_loffs, dup_counts,
         output_sh, output_sk_arg,
-        bandwidth_scratch, workspace_ptr,
-        tiling, NextCombineMagic());
+        workspace_ptr, tiling);
 }
 
 }  // namespace ascend_moonep::ops

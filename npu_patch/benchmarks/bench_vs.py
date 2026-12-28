@@ -15,7 +15,8 @@ Reported ops (public Buffer API end-to-end):
   - c_f:  buffer.combine(hidden only)
   - c_b:  buffer.combine(with route_weights gather)
   - pf:   launch_prefetch separately (for its share of d_f/d_b)
-grad_reduce is not timed but is checked under ``--verify``.
+grad_reduce is not timed but is checked under ``--verify``. Rank URMA Combine
+mutates its input: each eager sample excludes a fresh saved-plan Dispatch.
 
 ``--pf-overlap`` overlaps async prefetch (no rank barriers) with synchronous
 dispatch on the main stream; the standalone pf number is unchanged.
@@ -28,8 +29,8 @@ Prefetch is timed through the low-level ``launch_prefetch`` on per-rank
 ``[epn+B, H, H']`` symmetric chunks (``make_symmetric_experts``, same as
 ``test_prefetch.py``). ``Buffer.prefetch_weight`` is not used here: its full
 ``[E+B, H, H']`` weight pools need an E+B VMM per rank that the current shmem
-implementation does not support. Prefetch reads home rows locally rather than
-across ranks; the dispatch/combine comm paths are the cross-rank measurements.
+implementation does not support. Prefetch pulls the requested experts from
+their respective owners, including local copies and remote GETs.
 
 Prefetch bandwidth reports both ends: ingress (``pf_in_gbps``, experts pulled
 in) and egress (``pf_out_gbps``, home rows served to peers).
@@ -124,9 +125,9 @@ def make_symmetric_experts(device_id, R, E, H, Hp, B):
 # Shared timing harness — eager npu-event timing, cross-rank mean us
 # ---------------------------------------------------------------------------
 
-def time_op(fn, group, rank, warmup=20, iters=50, cudagraph=True):
+def time_op(fn, group, rank, warmup=20, iters=50, cudagraph=True, before_each=None):
     return time_kernel(fn, group, rank, warmup=warmup, iters=iters,
-                       agg="mean", cudagraph=cudagraph)["us"]
+                       agg="mean", cudagraph=cudagraph, before_each=before_each)["us"]
 
 
 def gbps(S, K, H, us):
@@ -153,8 +154,14 @@ def _precision_stats(real, golden):
     """Return (max_abs, max_rel, n_bad); bad needs both errors >= 1e-2."""
     ae = (real.float() - golden.float()).abs()
     re = ae / (golden.float().abs() + 1e-8)
-    bad = (ae >= 1e-2) & (re >= 1e-2)
+    bad = ~torch.isfinite(ae) | ((ae >= 1e-2) & (re >= 1e-2))
     return ae.max().item(), re.max().item(), int(bad.sum().item())
+
+
+def _weight_row(expert, projection, H, hp, dev):
+    # Rebuild one remote row at a time, without gathering R copies of the weight pool.
+    g = torch.Generator(device=dev).manual_seed(5000 + 3 * expert + projection)
+    return torch.randn(H, hp, dtype=torch.bfloat16, device=dev, generator=g)
 
 
 def _grad_value_row(local_expert, H, Hp, dev):
@@ -215,12 +222,12 @@ class MoonEPRunner:
 
     def __init__(self, group, R, S, K, E, H, num_sms, local_rank, hp=2048,
                  use_udma=False, pf_overlap=False, verify=False,
-                 verify_stages=None, verify_trace=False, dedup_mode="rank"):
+                  verify_stages=None, verify_trace=False, dedup_mode="rank",
+                  verify_order_iters=3):
         if pf_overlap and not _PREFETCH_HAS_RANK_BARRIERS:
             raise RuntimeError(
                 '--pf-overlap requires launch_prefetch rank_barriers support')
         self.group = group
-        self.num_sms = num_sms
         self.rank = dist.get_rank(group)
         self.R = R
         self.S = S
@@ -245,6 +252,10 @@ class MoonEPRunner:
                              use_udma=use_udma, dedup_mode=dedup_mode,
                              explicitly_destroy=True)
         self.ctx = self.buffer._require_ctx()
+        self.num_sms = self.ctx['num_sms']
+        self.verify_order_iters = verify_order_iters
+        self._rank_urma = dedup_mode == 'rank' and self.ctx['_combine_use_udma']
+        self._exact_prefetch = verify and 'prefetch' in self.verify_stages
         # Pre-allocate the plan + outputs once (test_planning.py pattern): the
         # timed ops reuse these instead of allocating per call.
         self.plan, self.cu_seqlens = allocate_planning_outputs(self.ctx)
@@ -271,10 +282,14 @@ class MoonEPRunner:
         g = torch.Generator(device=dev).manual_seed(5000 + self.rank)
         # Each rank initializes its OWN home rows: the local chunk rows [0:epn)
         # (global experts [rank*epn:(rank+1)*epn]), exactly as test_prefetch.py.
-        for chunk in self._weight_chunks:
-            chunk[:self.epn].copy_(
-                torch.randn(self.epn, H, hp, dtype=torch.bfloat16,
-                            device=dev, generator=g))
+        for c, chunk in enumerate(self._weight_chunks):
+            if self._exact_prefetch:
+                for le in range(self.epn):
+                    chunk[le].copy_(_weight_row(self.rank * self.epn + le, c, H, hp, dev))
+            else:
+                chunk[:self.epn].copy_(
+                    torch.randn(self.epn, H, hp, dtype=torch.bfloat16,
+                                device=dev, generator=g))
         torch.npu.synchronize()
 
         # --verify grad_reduce needs extra fp32 chunks (~11 GB); allocate only
@@ -410,6 +425,12 @@ class MoonEPRunner:
                         build_dedup_map=False)
         self._prefetch()
 
+    def restore_combine_input(self):
+        # The prologue overwrites primary rows. Restore both views on this
+        # stream so the following start event excludes the entire dispatch.
+        launch_dispatch(self.ctx, self.hidden, self.weights, self.plan,
+                        build_dedup_map=True)
+
     def combine_fwd(self):
         # c_f: hidden only
         launch_combine(self.ctx, self.output_sh, self.plan, output_sk=None)
@@ -515,10 +536,13 @@ class MoonEPRunner:
             for r in range(R)
         ])
         try:
-            exp = plan_expectation(topk_all, tpe_from_topk, rank=self.rank,
-                                   NvS=NvS, dedup_mode=self.buffer.dedup_mode,
-                                   ranks_per_server=self.buffer.ranks_per_server,
-                                   a3_server=_C.A3_SERVER_DEDUP)
+            exp = plan_expectation(
+                topk_all, tpe_from_topk, rank=self.rank, NvS=NvS,
+                dedup_mode=self.buffer.dedup_mode,
+                ranks_per_server=self.buffer.ranks_per_server,
+                stripe_rank_placement=self.ctx['_dispatch_use_udma'],
+                a3_server=_C.A3_SERVER_DEDUP,
+            )
         except Exception as exc:  # local reference model; deterministic per rank
             return _report_ok(f'plan            (model error: {exc!r})', False,
                               self.rank, self.group, dev)
@@ -650,6 +674,9 @@ class MoonEPRunner:
     def _verify_combine(self, hidden, weights):
         dev = f"npu:{self.local_rank}"
         # c_f: no expert math, so the K routes sum to K * hidden.
+        if self._rank_urma:
+            self.output_sh.fill_(float('nan'))
+            self.restore_combine_input()
         self.combine_fwd()
         torch.npu.synchronize()
         golden_h = (hidden.float() * float(self.K)).to(torch.bfloat16)
@@ -659,9 +686,19 @@ class MoonEPRunner:
             f'bad={a_bad})', a_bad == 0, self.rank, self.group, dev)
 
         # c_b: route-weight gather must reproduce the original [S, K] weights.
+        if self._rank_urma:
+            self.output_sh.fill_(float('nan'))
+            self.output_sk.fill_(float('nan'))
+            self.restore_combine_input()
         self.combine_bwd()
         torch.npu.synchronize()
+        if self._rank_urma:
+            _, _, bad = _precision_stats(self.output_sh, golden_h)
+            ok_h = _report_ok(f'combine bwd hidden (bad={bad})', bad == 0,
+                              self.rank, self.group, dev) and ok_h
         w_abs, w_rel, w_bad = _precision_stats(self.output_sk, weights)
+        if self._rank_urma:
+            w_bad = (self.output_sk != weights).sum().item()
         ok_w = _report_ok(
             f'combine weights (max_abs={w_abs:.4g} max_rel={w_rel:.4g} '
             f'bad={w_bad})', w_bad == 0, self.rank, self.group, dev)
@@ -670,48 +707,19 @@ class MoonEPRunner:
     def _verify_prefetch(self):
         dev = f"npu:{self.local_rank}"
         SENT = -123.0
-        # Fingerprint home rows (sum + abs-sum) and all_gather, so any rank can
-        # validate a slot without moving full weights.
-        fp = torch.zeros(3, self.epn, 2, dtype=torch.float32, device=dev)
-        for c, chunk in enumerate(self._weight_chunks):
-            home = chunk[:self.epn].float()
-            fp[c, :, 0] = home.sum(dim=(1, 2))
-            fp[c, :, 1] = home.abs().sum(dim=(1, 2))
-        gathered = [torch.empty_like(fp) for _ in range(self.R)]
-        dist.all_gather(gathered, fp, group=self.group)
-        home_fp = torch.stack(gathered)  # [R, 3, epn, 2] indexed by owner rank
-
-        for slot in self.prefetch_buffers:
-            slot.fill_(SENT)
-        torch.npu.synchronize()
-        ShmemRuntime.barrier(group=self.group)
+        for slots in self.prefetch_buffers:
+            slots.fill_(SENT)
+        self._sync_ranks()
         self._prefetch()
-        torch.npu.synchronize()
-        ShmemRuntime.barrier(group=self.group)
-
+        self._sync_ranks()
         plan_row = self.plan.experts_to_copy[self.rank].cpu()  # [B]
-        ncell = float(self.H * self.hp)
         ok = True
-        worst = 0.0
-        for c in range(3):
-            slots = self.prefetch_buffers[c].float()
-            s_sum = slots.sum(dim=(1, 2))
-            s_abs = slots.abs().sum(dim=(1, 2))
-            for b in range(self.B):
-                e = int(plan_row[b])
-                if e < 0:
-                    exp_sum, exp_abs = SENT * ncell, abs(SENT) * ncell
-                else:
-                    owner, le = e // self.epn, e % self.epn
-                    exp_sum = home_fp[owner, c, le, 0].item()
-                    exp_abs = home_fp[owner, c, le, 1].item()
-                rel = max(abs(s_sum[b].item() - exp_sum) / (abs(exp_sum) + 1.0),
-                          abs(s_abs[b].item() - exp_abs) / (exp_abs + 1.0))
-                worst = max(worst, rel)
-                if rel > 1e-4:
-                    ok = False
-        return _report_ok(f'prefetch slots  (worst rel fp diff={worst:.3g})',
-                          ok, self.rank, self.group, dev)
+        for c, slots in enumerate(self.prefetch_buffers):
+            for slot, expert in enumerate(plan_row.tolist()):
+                expected = (_weight_row(expert, c, self.H, self.hp, dev) if expert >= 0
+                            else torch.full_like(slots[slot], SENT))
+                ok &= torch.equal(slots[slot], expected)
+        return _report_ok('prefetch slots  (all elements)', ok, self.rank, self.group, dev)
 
     def _verify_grad_reduce(self):
         dev = f"npu:{self.local_rank}"
@@ -721,23 +729,21 @@ class MoonEPRunner:
             self.expert_grads[le].copy_(_grad_value_row(le, H, hp, dev))
         for b in range(B):
             self.reduce_buffers[b].copy_(_slot_value_row(self.rank, b, H, hp, dev))
-        # Fence with HCCL, not the shmem barrier: the kernel uses the same
-        # cann-shmem counter internally. npu.sync drains local fills; HCCL
-        # then orders peers.
-        torch.npu.synchronize()
-        dist.barrier(group=self.group)
+
+        def submit(requests):
+            # HCCL publishes slot fills without reusing the kernel's SHMEM counter.
+            self._verify_stage_boundary()
+            launch_grad_reduce(self.expert_grads, self.reduce_buffers, requests,
+                               rank=self.rank, num_sms=self.num_sms,
+                               meta_buf=None, meta_stride=0, barrier_off=0,
+                               grid_sync_bar=None)
+            self._verify_stage_boundary()
 
         plan = self.plan.experts_to_copy.contiguous()  # [R, B] int32, global ids
         self._trace(f'grad_reduce: LAUNCH (max_recv={self.max_recv} '
                     f'max_send={self.max_send})')
-        launch_grad_reduce(self.expert_grads, self.reduce_buffers, plan,
-                           rank=self.rank, num_sms=self.num_sms,
-                           meta_buf=None, meta_stride=0, barrier_off=0,
-                           grid_sync_bar=None)
-        self._trace('grad_reduce: launched, syncing...')
-        torch.npu.synchronize()
+        submit(plan)
         self._trace('grad_reduce: sync OK')
-        dist.barrier(group=self.group)
 
         plan_cpu = plan.cpu()
         # Expected: pristine row + all peer contributions targeting this rank.
@@ -756,7 +762,9 @@ class MoonEPRunner:
                 exp += _slot_value_row(src, b, H, hp, dev)
             ae = (self.expert_grads[le] - exp).abs().max().item()
             worst = max(worst, ae)
-            if not torch.allclose(self.expert_grads[le], exp, rtol=0, atol=1e-3):
+            if self.ctx['_grad_reduce_use_udma']:
+                grads_ok &= torch.equal(self.expert_grads[le].view(torch.int32), exp.view(torch.int32))
+            elif not torch.allclose(self.expert_grads[le], exp, rtol=0, atol=1e-3):
                 grads_ok = False
         # Consumed slots zeroed; idle slots untouched.
         zero_ok, unchanged_ok = True, True
@@ -768,6 +776,24 @@ class MoonEPRunner:
                                  _slot_value_row(self.rank, b, H, hp, dev)):
                 unchanged_ok = False
         ok = grads_ok and zero_ok and unchanged_ok
+        if self.ctx['_grad_reduce_use_udma'] and self.R >= 3 and self.verify_order_iters:
+            # Force contributions to expert zero from all ranks. In source order
+            # (+2**25, -2**25, +1, 0, ...) yields 1; reordering can lose the 1.
+            stress = torch.full_like(plan, -1)
+            stress[:, 0] = 0
+            expected = torch.full_like(self.expert_grads[0], float(self.rank == 0))
+            ordered = True
+            for _ in range(self.verify_order_iters):
+                self.expert_grads.zero_()
+                self.reduce_buffers.fill_(7.)
+                self.reduce_buffers[0].fill_({0: 2**25, 1: -(2**25), 2: 1}.get(self.rank, 0))
+                submit(stress)
+                ordered &= torch.equal(self.expert_grads[0].view(torch.int32), expected.view(torch.int32))
+                ordered &= not (self.expert_grads[1:] != 0).any().item()
+                ordered &= not (self.reduce_buffers[0] != 0).any().item()
+                ordered &= not (self.reduce_buffers[1:] != 7).any().item()
+            ok = _report_ok(f'grad_reduce ordered ({self.verify_order_iters} repeats)', ordered,
+                            self.rank, self.group, dev) and ok
         return _report_ok(
             f'grad_reduce     (grads={grads_ok} zero={zero_ok} '
             f'unchanged={unchanged_ok} max_abs={worst:.4g})',
@@ -806,7 +832,8 @@ def main():
     ap.add_argument('--hp', type=int, default=3072,
                     help='Expert weight inner dim H\' (MoE intermediate size) '
                          'for the MoonEP prefetch op (default: %(default)s)')
-    ap.add_argument('--num-sms', type=int, default=32)
+    ap.add_argument('--num-sms', type=lambda x: None if x.lower() == 'auto' else int(x), default=32,
+                    help='AIV budget (default 32); auto uses the Buffer default.')
     ap.add_argument('--warmup', type=int, default=20)
     ap.add_argument('--iters', type=int, default=50)
     ap.add_argument('--ip-port', default=None,
@@ -834,7 +861,11 @@ def main():
                          '(default: %(default)s).')
     ap.add_argument('--verify-trace', action='store_true',
                     help='Print per-rank markers around each verify op.')
+    ap.add_argument('--verify-order-iters', type=int, default=3,
+                    help='Rank URMA FP32 cancellation repeats per verified point (0 disables).')
     args = ap.parse_args()
+    if args.verify_order_iters < 0:
+        ap.error('--verify-order-iters must be nonnegative')
 
     rank, world_size, local_rank = setup()
     local_rank = local_device_index(local_rank)
@@ -863,7 +894,8 @@ def main():
                           hp=args.hp, use_udma=use_udma,
                           pf_overlap=args.pf_overlap, verify=args.verify,
                           verify_stages=args.verify_stages.split(','),
-                          verify_trace=args.verify_trace, dedup_mode=args.dedup_mode)
+                          verify_trace=args.verify_trace, dedup_mode=args.dedup_mode,
+                          verify_order_iters=args.verify_order_iters)
     if not ShmemRuntime.is_initialized():
         if args.ip_port is not None or multi_node:
             # Multi-node: ip_port/DEFAULT bootstrap; when ip_port is omitted it
@@ -917,10 +949,11 @@ def main():
                           args.iters, cudagraph=args.cudagraph)
             d_b = time_op(runner.dispatch_bwd, group, rank, args.warmup,
                           args.iters, cudagraph=args.cudagraph)
+            restore = runner.restore_combine_input if runner._rank_urma else None
             c_f = time_op(runner.combine_fwd, group, rank, args.warmup,
-                          args.iters, cudagraph=args.cudagraph)
+                          args.iters, cudagraph=args.cudagraph, before_each=restore)
             c_b = time_op(runner.combine_bwd, group, rank, args.warmup,
-                          args.iters, cudagraph=args.cudagraph)
+                          args.iters, cudagraph=args.cudagraph, before_each=restore)
             plan_us = time_op(runner.planning, group, rank, args.warmup,
                               args.iters, cudagraph=args.cudagraph)
             pf = time_op(runner.prefetch, group, rank, args.warmup, args.iters,

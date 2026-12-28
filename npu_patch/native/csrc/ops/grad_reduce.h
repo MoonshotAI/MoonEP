@@ -6,6 +6,9 @@
 
 namespace ascend_moonep::ops {
 
+// Shared local scratch for both URMA entries, in FP32 elements (0 for invalid blocks).
+int64_t GradReduceWorkspaceElements(int64_t blocks);
+
 void GradReduce(
     torch::Tensor expert_grads,
     torch::Tensor reduce_buffers,

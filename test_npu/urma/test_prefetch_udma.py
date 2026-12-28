@@ -9,7 +9,6 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from kernel_test_utils import init_shmem
-import os
 
 import pytest
 import torch
@@ -185,9 +184,6 @@ def run_case(rank, local_rank, R, case):
     num_sms = case["num_sms"]
     device = f"npu:{local_device_index(local_rank)}"
 
-    assert H % 128 == 0 and Hp % 128 == 0, \
-        f"{case['name']}: H/Hp must be multiples of 128"
-
     keepalive = make_symmetric_experts(rank, R, E, H, Hp, B, local_rank)
     allocation = getattr(keepalive, "_vmm_allocation", None)
     epn = (E + R - 1) // R
@@ -212,9 +208,7 @@ def run_case(rank, local_rank, R, case):
         dist.barrier()
         os.environ["ASCEND_MOONEP_USE_UDMA"] = "1"
         os.environ["ASCEND_MOONEP_PREFETCH_USE_UDMA"] = "1"
-        init_shmem(
-            group=None, enable_udma=True, qp_count=2
-        )
+        init_shmem(group=None, enable_udma=True, qp_count=case.get("qp_count", 2))
 
         symmetric_base = map_to_sym_ptr(
             keepalive.data_ptr(), "prefetch_udma_chunk"
@@ -278,6 +272,26 @@ def test_prefetch_udma_case(dist_env, case):
     rank, local_rank, world_size = dist_env
     if rank == 0:
         print(f"[test_prefetch_udma] Running case={case['name']} with R={world_size}")
+    run_case(rank, local_rank, world_size, case)
+
+
+@pytest.mark.parametrize("qp_count,num_sms,H,Hp", [
+    pytest.param(1, 32, 128, 128, id="single_qp_fallback"),
+    pytest.param(2, 32, 128, 128, id="dual_qp_3to1"),
+    pytest.param(2, 24, 129, 131, id="unaligned_row_fallback"),
+    pytest.param(2, 17, 129, 144, id="odd_aiv_aligned_tail"),
+    # Nine 9 MiB QP0 requests cross the 64 MiB limit before the WQE limit.
+    pytest.param(2, 48, 2048, 3072, id="dual_qp_48aiv"),
+    pytest.param(2, 64, 128, 128, id="dual_qp_64aiv"),
+])
+def test_prefetch_udma_policy(dist_env, monkeypatch, qp_count, num_sms, H, Hp):
+    monkeypatch.setenv("ASCEND_MOONEP_DEDUP_MODE", "rank")
+    monkeypatch.setenv("ASCEND_MOONEP_SERVER_DEDUP", "0")
+    rank, local_rank, world_size = dist_env
+    # Exercise the last peer and a ninth request on one QP (window rollover).
+    case = dict(name=f"prefetch_policy_qp{qp_count}", E=world_size, H=H,
+                Hp=Hp, B=12, num_sms=num_sms, qp_count=qp_count,
+                experts=lambda E: [rank, (rank - 1) % E, -1] + [(rank + 1) % E] * 9)
     run_case(rank, local_rank, world_size, case)
 
 

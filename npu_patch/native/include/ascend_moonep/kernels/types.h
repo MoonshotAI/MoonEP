@@ -23,12 +23,10 @@ inline constexpr uint32_t kMoonEPWeightAggCapacity = (256 * 1024 - 64) / 8;
 // For multi-round dispatch align full windows to the kernel's vector compare width.
 inline constexpr uint32_t kMoonEPWeightAggRoundRoutes = kMoonEPWeightAggCapacity / 64 * 64;
 inline constexpr uint32_t kMoonEPUdmaCombineQpCount = 2;
-inline constexpr uint32_t kMoonEPUdmaCombineBandwidthScratchAlign = 64;
-inline constexpr uint32_t kMoonEPUdmaCombineBandwidthStatsStride = 8;
-inline constexpr uint32_t kMoonEPUdmaCombineBandwidthStatsElems =
-    kMoonEPAivNum * kMoonEPUdmaCombineBandwidthStatsStride;
-inline constexpr uint32_t kMoonEPUdmaCombineBandwidthScratchBytes =
-    kMoonEPUdmaCombineBandwidthStatsElems * sizeof(int64_t);
+// Two shared FP32 banks; bound the total scratch independently of EP.
+inline constexpr int64_t kGradReduceMaxAivs = 64;
+inline constexpr int64_t kGradReduceElementsPerAiv = 1024 * 1024;
+inline constexpr int64_t kGradReduceMaxElements = 32 * 1024 * 1024;
 
 // Plan dedup tables are identical in both dedup domains; the domain only
 // changes the capacities and the duplicate address encoding:
@@ -91,7 +89,7 @@ struct alignas(8) MoonEPUdmaCombineTilingData {
     uint32_t rank;
     uint32_t with_weights;
     uint32_t server_dedup;
-    uint32_t reserved; // Preserve the 32-byte host/device tiling structure size.
+    uint32_t block_dim;         // Rank launch budget; unused by Server PUT
 };
 
 struct alignas(8) MoonEPDispatchTilingData {
@@ -102,7 +100,7 @@ struct alignas(8) MoonEPDispatchTilingData {
     uint32_t rank;
     uint32_t with_weights;
     uint32_t server_dedup;
-    uint32_t block_dim;         // MTE only; occupies the former tail padding
+    uint32_t block_dim;         // MTE width or Rank URMA launch budget
 };
 
 static_assert(sizeof(MoonEPDispatchTilingData) == 32, "dispatch tiling ABI must remain 32 bytes");
@@ -144,7 +142,7 @@ struct alignas(8) PlanningTilingData {
     uint32_t server_dedup;
     uint32_t combine_mode; // 0: base only; 1: fused tail; 2: precomputed-dst only.
     uint32_t combine_h;
-    uint32_t combine_reserved;
+    uint32_t rank_urma;         // Use the same rank layout for sizing and execution
     uint64_t combine_workspace;
     uint64_t combine_plan;
 };

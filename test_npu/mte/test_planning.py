@@ -296,10 +296,14 @@ def build_route_reference(
     NvS: int,
     *,
     ranks_per_domain: int = 1,
+    stripe_rank_placement: bool = False,
 ):
     world_size, num_tokens, num_topk = (int(v) for v in topk.shape)
     route_count = num_tokens * num_topk
     flat_topk = topk.reshape(world_size, route_count)
+
+    if stripe_rank_placement:
+        from npu_patch.benchmarks._verify_reference import stripe_rank_routes
 
     # Stable expert bucketing gives the exact expert-major, route-stable order.
     order = torch.argsort(flat_topk, dim=1, stable=True)
@@ -336,6 +340,8 @@ def build_route_reference(
             ordinals.unsqueeze(1),
             right=True,
         ).squeeze(1)
+        if stripe_rank_placement:
+            ordinals, dest_ranks = stripe_rank_routes(boundaries, ordinals, dest_ranks, NvS)
         previous_indices = (dest_ranks - 1).clamp_min(0)
         previous_boundaries = boundaries.gather(
             1,
@@ -424,6 +430,7 @@ def planning_reference(
     dup_rank: int,
     *,
     dedup_mode: str = "rank",
+    stripe_rank_placement: bool = False,
 ) -> PlanningReference:
     topk = topk.detach().cpu().to(torch.int64).contiguous()
     if topk.ndim != 3:
@@ -549,6 +556,8 @@ def planning_reference(
         expert_offsets,
         NvS,
         ranks_per_domain=ranks_per_domain,
+        stripe_rank_placement=(stripe_rank_placement and dedup_mode == "rank"
+                               and world_size >= RANKS_PER_SERVER and world_size % RANKS_PER_SERVER == 0),
     )
     raw_dst = raw_dst_3d.reshape(world_size, route_count)
 

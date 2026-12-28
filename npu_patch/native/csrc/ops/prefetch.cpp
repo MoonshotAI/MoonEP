@@ -87,10 +87,11 @@ torch::Tensor LaunchPrefetch(
     TORCH_CHECK(E > 0 && H > 0 && Hp > 0 && B > 0,
                 "prefetch dimensions must be positive");
 
-    // Keep URMA pull at 32 AIVs even for callers that don't use a Buffer.
-    const int64_t prefetch_num_sms = use_udma ? 32 : num_sms;
-    TORCH_CHECK(prefetch_num_sms > 0 && prefetch_num_sms <= std::numeric_limits<uint32_t>::max(),
+    // The GET kernel starts with a WORLD sync. All ranks must launch the
+    // requested width, even when only a few peers have active slots.
+    TORCH_CHECK(num_sms > 0 && num_sms <= std::numeric_limits<uint32_t>::max(),
                 "prefetch num_sms must be a positive uint32");
+    TORCH_CHECK(!use_udma || num_sms <= 64, "URMA prefetch supports at most 64 AIVs");
 
     aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
 #if defined(ASCEND_MOONEP_UDMA)
@@ -112,7 +113,7 @@ torch::Tensor LaunchPrefetch(
         H,
         Hp,
         B,
-        prefetch_num_sms);
+        num_sms);
     return prefetch_buffers;
 }
 

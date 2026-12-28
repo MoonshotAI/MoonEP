@@ -15,7 +15,8 @@ standalone stage tests call them without one:
   - ``launch_prefetch_from_ptrs(source_ptrs, prefetch_buffers, plan, local_experts, ...)``
   - ``launch_grad_reduce(remote_expert_grads, reduce_buffers, plan, rank, ...)``
   - ``launch_grad_reduce_targets(target_ptrs, reduce_buffers, plan, rank, num_sms)``
-Their Ascend contracts are described in ``ops.py``.
+Their Ascend contracts are described in ``ops.py``. Buffer ops pass their
+effective backend explicitly; standalone launchers default to the environment.
 """
 
 import torch
@@ -37,6 +38,10 @@ def _env_use_udma(name: str | None = None) -> bool:
     return os.environ.get(key, '0').strip().lower() in ('1', 'true', 'yes', 'on')
 
 
+def _resolve_use_udma(name: str, use_udma: bool | None) -> bool:
+    return _env_use_udma(name) if use_udma is None else use_udma
+
+
 def planning_workspace_sizes(
     num_tokens: int,
     num_topk: int,
@@ -46,6 +51,7 @@ def planning_workspace_sizes(
     core_num: int,
     *,
     server_dedup: bool = False,
+    use_udma: bool | None = None,
 ) -> tuple[int, int]:
     global _PLANNING
     if _PLANNING is None:
@@ -58,6 +64,7 @@ def planning_workspace_sizes(
             world_size,
             core_num,
             server_dedup,
+            not server_dedup and _resolve_use_udma('dispatch', use_udma),
         )
     )
     symmetric_bytes = int(
@@ -93,13 +100,16 @@ def launch_planning_op(
     server_dedup: bool = False,
     combine_workspace: torch.Tensor | None = None,
     hidden_size: int = 0,
+    *,
+    use_udma: bool | None = None,
 ) -> torch.Tensor | None:
     """Launch planning.
 
     ``server_dedup`` selects the kernel family: ``True`` runs the server-level
     dedup planner (which can also emit the fused combine execution plan when
     ``combine_workspace`` is given), ``False`` runs the legacy rank-level
-    planner and never produces a combine plan.
+    planner and never produces a combine plan. For rank dedup, ``use_udma``
+    selects placement according to the actual dispatch transport.
     """
     global _PLANNING
     if _PLANNING is None:
@@ -123,7 +133,7 @@ def launch_planning_op(
         core_num,
         rank,
         world_size,
-        _env_use_udma('planning'),
+        _resolve_use_udma('planning' if server_dedup else 'dispatch', use_udma),
         bool(server_dedup),
     )
     if combine_workspace is not None:
@@ -151,12 +161,10 @@ def launch_dispatch_op(
     server_dedup: bool = False,
     use_udma: bool | None = None,
 ) -> None:
-    """Launch dispatch; num_sms controls only the MTE AIV launch width."""
+    """Launch dispatch within the requested AIV budget."""
     global _DISPATCH
     if _DISPATCH is None:
         _DISPATCH = torch.classes.AscendMoonEP.Dispatch()
-    if use_udma is None:
-        use_udma = _env_use_udma('dispatch')
     args = (
         hidden_sh,
         route_weights,
@@ -172,7 +180,7 @@ def launch_dispatch_op(
         num_topk,
         world_size,
         rank,
-        use_udma,
+        _resolve_use_udma('dispatch', use_udma),
     )
     _DISPATCH.compute(*args, num_sms, bool(server_dedup))
 
@@ -215,7 +223,7 @@ def launch_dispatch_profile_op(
         num_topk,
         world_size,
         rank,
-        _env_use_udma('dispatch') if use_udma is None else use_udma,
+        _resolve_use_udma('dispatch', use_udma),
         bool(server_dedup),
     )
 
@@ -223,7 +231,7 @@ def launch_dispatch_profile_op(
 def launch_combine_op(
     hidden_buf: torch.Tensor,
     weight_buf: torch.Tensor | None,
-    sync_buffer: torch.Tensor,
+    sync_buffer: torch.Tensor | None,
     dst: torch.Tensor,
     dup_groups: torch.Tensor,
     dup_loffs: torch.Tensor,
@@ -238,11 +246,9 @@ def launch_combine_op(
     num_sms: int = 32,
     use_udma: bool | None = None,
 ) -> None:
-    """Select native/UDMA combine; num_sms controls the MTE launch width."""
+    """Keep the sync_buffer argument for existing callers; rank GET needs no pool."""
     global _COMBINE, _COMBINE_UDMA
-    if use_udma is None:
-        use_udma = _env_use_udma("combine")
-    if use_udma:
+    if _resolve_use_udma('combine', use_udma):
         if _COMBINE_UDMA is None:
             _COMBINE_UDMA = torch.classes.AscendMoonEP.CombineUrma()
         _COMBINE_UDMA.compute(
@@ -260,6 +266,7 @@ def launch_combine_op(
             num_topk,
             world_size,
             rank,
+            num_sms,
         )
         return
 
@@ -363,6 +370,8 @@ def launch_prefetch(
     prefetch_buffers: torch.Tensor,
     experts_to_copy: torch.Tensor,
     num_sms: int,
+    *,
+    use_udma: bool | None = None,
 ) -> torch.Tensor:
     """Prefetch selected expert weights using the registered custom class."""
     assert remote_expert.dtype == torch.bfloat16
@@ -383,19 +392,25 @@ def launch_prefetch(
         _PREFETCH_WEIGHT = torch.classes.AscendMoonEP.PrefetchWeight(0)
     return _PREFETCH_WEIGHT.compute(
         remote_expert, prefetch_buffers, experts_to_copy,
-        num_experts, num_sms, 0, _env_use_udma('prefetch'))
+        num_experts, num_sms, 0, _resolve_use_udma('prefetch', use_udma))
 
 
 def launch_prefetch_from_ptrs(source_ptrs, prefetch_buffers, experts_to_copy,
-                              local_experts, *, num_sms: int = 32):
+                              local_experts, *, num_sms: int = 32,
+                              use_udma: bool | None = None):
     """Submit prepared weight pointers; MTE uses ``num_sms`` AIVs."""
-    use_udma = _env_use_udma('prefetch')
     global _PREFETCH_WEIGHT
     if _PREFETCH_WEIGHT is None:
         _PREFETCH_WEIGHT = torch.classes.AscendMoonEP.PrefetchWeight(0)
     return _PREFETCH_WEIGHT.compute_from_ptrs(
         source_ptrs, prefetch_buffers, experts_to_copy,
-        local_experts, use_udma, num_sms)
+        local_experts, _resolve_use_udma('prefetch', use_udma), num_sms)
+
+
+def _grad_blocks(num_sms: int, use_udma: bool) -> int:
+    if type(num_sms) is not int or num_sms < 1 or (use_udma and num_sms > 64):
+        raise ValueError('expected a positive integer num_sms (at most 64 for URMA)')
+    return min(num_sms, 64)
 
 
 def launch_grad_reduce(
@@ -408,6 +423,8 @@ def launch_grad_reduce(
     meta_stride: int,
     barrier_off: int,
     grid_sync_bar: torch.Tensor,
+    *,
+    use_udma: bool | None = None,
 ) -> None:
     """Accumulate symmetric reduce slots into owner gradients.
 
@@ -434,7 +451,8 @@ def launch_grad_reduce(
     assert experts_to_copy.is_contiguous()
     assert experts_to_copy.ndim == 2
     assert isinstance(rank, int)
-    assert isinstance(num_sms, int) and num_sms > 0
+    use_udma = _resolve_use_udma('grad_reduce', use_udma)
+    blocks = _grad_blocks(num_sms, use_udma)
 
     epn, H, Hp = (int(value) for value in remote_expert_grads.shape)
     B, buf_H, buf_Hp = (int(value) for value in remote_reduce_buffers.shape)
@@ -460,8 +478,8 @@ def launch_grad_reduce(
         R,
         B,
         rank,
-        min(num_sms, 64),
-        _env_use_udma('grad_reduce'),
+        blocks,
+        use_udma,
     )
 
 
@@ -472,6 +490,8 @@ def launch_grad_reduce_targets(
     rank: int,
     num_sms: int,
     udma_workspace: torch.Tensor | None = None,
+    *,
+    use_udma: bool | None = None,
 ) -> None:
     """Explicit canonical-pointer contract, distinct from the dense entry.
 
@@ -479,12 +499,11 @@ def launch_grad_reduce_targets(
     FP32 matrix addresses. Each target is contiguous [H, H']; targets remain
     alive, disjoint and address-stable until completion. They need not be
     symmetric or adjacent. Only ``reduce_buffers[B,H,H']`` is a symmetric
-    source bank. The launcher reads the grad_reduce environment flag for
-    both Buffer and standalone calls. UDMA needs
-    setup-owned local FP32 scratch of at least
-    512*1024*max(2*min(num_sms,64),R*B) elements through completion.
+    source bank. Standalone calls default to the grad_reduce environment flag.
+    UDMA needs setup-owned local FP32 scratch of at least
+    ``_C._grad_reduce_workspace_elements(num_sms)`` elements through completion.
     The native entry validates the scratch metadata and capacity.
-    MTE uses ordered addition; UDMA retains dense UDMA's atomic-add ordering.
+    Both backends accumulate into existing FP32 gradients in (rank, slot) order.
     Both fuse reduction, an AIV WORLD barrier and valid-slot clearing.
     Callers must establish cross-rank input readiness before submission.
     Completion covers local targets and local slot clearing, as in dense.
@@ -499,7 +518,6 @@ def launch_grad_reduce_targets(
     assert experts_to_copy.dtype == torch.int32
     assert experts_to_copy.is_contiguous() and experts_to_copy.ndim == 2
     assert isinstance(rank, int)
-    assert isinstance(num_sms, int) and num_sms > 0
     epn = int(target_ptrs.numel())
     B, H, Hp = (int(value) for value in reduce_buffers.shape)
     R, plan_B = (int(value) for value in experts_to_copy.shape)
@@ -510,8 +528,8 @@ def launch_grad_reduce_targets(
     assert reduce_buffers.device == device
     assert experts_to_copy.device == device
 
-    use_udma = _env_use_udma('grad_reduce')
-    blocks = min(num_sms, 64)
+    use_udma = _resolve_use_udma('grad_reduce', use_udma)
+    blocks = _grad_blocks(num_sms, use_udma)
     global _GRAD_REDUCE
     if _GRAD_REDUCE is None:
         _GRAD_REDUCE = torch.classes.AscendMoonEP.GradReduce()

@@ -73,7 +73,7 @@ def fmt4(x: float) -> str:
 
 
 def time_kernel(fn, group, rank, *, warmup: int = 5, iters: int = 20,
-                agg: str = "mean", cudagraph: bool = True):
+                agg: str = "mean", cudagraph: bool = True, before_each=None):
     """Time a raw kernel launch (no Buffer-flow seam). Return ``{status, us}``.
 
     ``warmup`` + ``iters`` launches timed with npu events on the current stream;
@@ -84,18 +84,29 @@ def time_kernel(fn, group, rank, *, warmup: int = 5, iters: int = 20,
     ``torch.npu.CUDAGraph`` and times the replay, removing per-launch host
     overhead (mirrors ``MoonEP/benchmarks/bench_comm.py::time_gpu_op``). If the
     flow is not capturable (e.g. a host-side cross-rank sync inside), it falls
-    back to the eager loop with a rank-0 note.
+    back to the eager loop with a rank-0 note. For an in-place op, passing
+    ``before_each`` restores inputs outside each eager event pair, including
+    before warmups. A single timed graph replay cannot exclude those restores.
     """
     for _ in range(warmup):
+        if before_each is not None:
+            before_each()
         fn()
     torch.npu.synchronize()
     dist.barrier(group=group)
 
-    start = torch.npu.Event(enable_timing=True)
-    end = torch.npu.Event(enable_timing=True)
+    pairs = [(torch.npu.Event(enable_timing=True), torch.npu.Event(enable_timing=True))
+             for _ in range(iters if before_each is not None else 1)]
+    start, end = pairs[0]
 
     captured = False
-    if cudagraph and hasattr(torch.npu, 'CUDAGraph') and hasattr(torch.npu, 'graph'):
+    if before_each is not None:
+        for begin, finish in pairs:
+            before_each()
+            begin.record()
+            fn()
+            finish.record()
+    elif cudagraph and hasattr(torch.npu, 'CUDAGraph') and hasattr(torch.npu, 'graph'):
         try:
             g = torch.npu.CUDAGraph()
             with torch.npu.graph(g):
@@ -113,13 +124,14 @@ def time_kernel(fn, group, rank, *, warmup: int = 5, iters: int = 20,
                       flush=True)
             torch.npu.synchronize()
             dist.barrier(group=group)
-    if not captured:
+    if not captured and before_each is None:
         start.record()
         for _ in range(iters):
             fn()
         end.record()
-    end.synchronize()
-    local_us = start.elapsed_time(end) / iters * 1e3  # ms -> us
+    pairs[-1][1].synchronize()
+    elapsed_ms = sum(begin.elapsed_time(finish) for begin, finish in pairs)
+    local_us = elapsed_ms / iters * 1e3  # ms -> us
 
     dev = torch.device(f"npu:{torch.npu.current_device()}")
     ws = dist.get_world_size(group=group)

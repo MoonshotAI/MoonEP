@@ -4,6 +4,7 @@
 #include <limits>
 
 #include "ascend_moonep/kernels/arch_config.h"
+#include "ascend_moonep/kernels/rank_urma_schedule.h"
 #include "ascend_moonep/kernels/types.h"
 #include "csrc/launcher.h"
 #include "shmem.h"
@@ -36,6 +37,21 @@ struct CheckedDispatchArgs {
     MoonEPDispatchTilingData tiling;
 };
 
+#if defined(ASCEND_MOONEP_UDMA)
+void CheckRankUrmaDispatchSync(
+    const torch::Tensor& sync_buffer, const torch::Tensor& hidden_sh, uint32_t ranks) {
+    CheckNpuContiguous(sync_buffer, "sync_buffer");
+    CheckSameDevice(sync_buffer, hidden_sh, "sync_buffer");
+    TORCH_CHECK(sync_buffer.scalar_type() == torch::kUInt8, "sync_buffer must be uint8");
+    // Only the completion and credit slots are accessed by the rank kernel.
+    const uint64_t required_bytes = static_cast<uint64_t>(ranks) * kRankUrmaSyncBytesPerRank;
+    TORCH_CHECK(static_cast<uint64_t>(sync_buffer.numel()) >= required_bytes,
+                "sync_buffer is too small for rank URMA dispatch: need ", required_bytes, " bytes");
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(sync_buffer.data_ptr()) % kRankUrmaSignalBytes == 0U,
+                "rank URMA dispatch sync_buffer must be 512-byte aligned");
+}
+#endif
+
 CheckedDispatchArgs CheckDispatchArgs(
     torch::Tensor hidden_sh,
     c10::optional<torch::Tensor> route_weights,
@@ -61,8 +77,8 @@ CheckedDispatchArgs CheckDispatchArgs(
                     " or a multiple of ", kMoonEPServerDispatchGroupWidth,
                     " up to ", kMoonEPServerDispatchMaxRanks, "; got R=", R);
     }
-    if (server_dedup) {
-        TORCH_CHECK(R == aclshmem_n_pes(), "server dispatch R must match the active CANN-SHMEM world");
+    if (server_dedup || use_udma) {
+        TORCH_CHECK(R == aclshmem_n_pes(), "dispatch R must match the active CANN-SHMEM world");
     }
 
     CheckNpuContiguous(hidden_sh, "hidden_sh");
@@ -144,6 +160,8 @@ CheckedDispatchArgs CheckDispatchArgs(
     TORCH_CHECK(!server_dedup_tables || (use_udma ? ascend_moonep::kUdmaAvailable
                                                  : ascend_moonep::kMteServerAvailable),
                 "unsupported server dispatch engine for this build");
+    TORCH_CHECK(!use_udma || server_dedup_tables || SupportsRankUrma(static_cast<uint32_t>(R)),
+                "rank URMA dispatch requires R<=8, an even R<=16, or a multiple of 8");
     TORCH_CHECK(!server_dedup_tables || R % ascend_moonep::kServerRanksPerDomain == 0,
                 "server dispatch requires R divisible by ", ascend_moonep::kServerRanksPerDomain, ", got ", R);
     const int64_t dup_capacity = server_dedup_tables ? ascend_moonep::kServerRanksPerDomain * NvS : NvS;
@@ -241,8 +259,12 @@ MoonEPDispatch(
             hidden_buf, args.route_weights_buf, sync_buffer,
             args.tiling, NextServerDispatchMagic(args.tiling));
     } else {
-        // Rank-level dedup: the legacy kernel, frozen before the server dedup
-        // optimization so that rank-level results stay on the old baseline.
+#if defined(ASCEND_MOONEP_UDMA)
+        CheckRankUrmaDispatchSync(sync_buffer, hidden_sh, args.tiling.R);
+        TORCH_CHECK(num_sms >= RankUrmaGroupWidth(args.tiling.R) && num_sms <= 64,
+                    "Rank URMA Dispatch requires one group through 64 AIVs");
+        args.tiling.block_dim = static_cast<uint32_t>(num_sms);
+#endif
         LaunchMoonEPDispatchUdmaLegacyKernel(
             hidden_sh, args.route_weights, dst,
             dup_groups, dup_loffs, dup_counts,
@@ -294,6 +316,10 @@ MoonEPDispatchProfile(
                 hidden_buf, args.route_weights_buf, sync_buffer, profile_cycles,
                 args.tiling, NextServerDispatchMagic(args.tiling));
         } else {
+#if defined(ASCEND_MOONEP_UDMA)
+            CheckRankUrmaDispatchSync(sync_buffer, hidden_sh, args.tiling.R);
+            args.tiling.block_dim = kMoonEPAivNum; // Fixed 32-row profile ABI.
+#endif
             LaunchMoonEPDispatchUdmaLegacyProfileKernel(
                 hidden_sh, args.route_weights, dst,
                 dup_groups, dup_loffs, dup_counts,
