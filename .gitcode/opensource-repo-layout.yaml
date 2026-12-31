@@ -1,0 +1,54 @@
+project: Ascend/MoonEP
+version: "1.0"
+
+directories:
+  # ===== NPU 第一方源码：纳入昇腾检查 =====
+  - path: "./npu_patch/"
+    type: source
+  - path: "./moonep/"
+    type: source
+
+  # ===== npu_patch 内的非业务源码：最长前缀覆盖，skip =====
+  - path: "./npu_patch/3rdparty/"
+    type: third_party
+  - path: "./npu_patch/benchmarks/"
+    type: test
+  - path: "./npu_patch/example/"
+    type: examples
+  - path: "./npu_patch/scripts/"
+    type: scripts
+
+  # 待确认：未提交的上游 shmem 补丁/文档；不加此条则会继承 npu_patch 的 source
+  - path: "./npu_patch/patches/"
+    type: third_party
+
+  # 测试目录，显式标注便于阅读（本来也不在 source 子树内）
+  - path: "./test_npu/"
+    type: test
+  - path: "./tests/"
+    type: test
+
+files:
+  # ===== moonep/ 中与上游一致的原文件：skip =====
+  - path: "./moonep/_common.py"
+    type: upstream
+  - path: "./moonep/api.py"
+    type: upstream
+  - path: "./moonep/combine.py"
+    type: upstream
+  - path: "./moonep/combine_prologue.py"
+    type: upstream
+  - path: "./moonep/constants.py"
+    type: upstream
+  - path: "./moonep/dispatch.py"
+    type: upstream
+  - path: "./moonep/dispatch_epilogue.py"
+    type: upstream
+  - path: "./moonep/grad_reduce.py"
+    type: upstream
+  - path: "./moonep/inter_rank_sync.py"
+    type: upstream
+  - path: "./moonep/planning.py"
+    type: upstream
+  - path: "./moonep/prefetch.py"
+    type: upstream
