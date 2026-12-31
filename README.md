@@ -119,6 +119,40 @@ the same values in a contiguous CUDA `int32` tensor. For `R` ranks, check
 An override applies to one dispatch. Omit `plan` when passing new quotas.
 For CUDA Graphs, update `q` in place on the replay stream before replay.
 
+## Sharing an activation window across batch sizes
+
+For eager BF16 inference in a single NVLink domain, build the same pool on
+every rank. Each entry is a Buffer with its own `S`, planner, routing metadata
+and scratch space. The largest entry owns the hidden communication window.
+The other entries reuse its prefix with their own padded row counts.
+
+```python
+pool = Buffer.create_capacity_pool(
+    capacities=(128, 256, 384), H=4096, K=2, E=8, num_ep_ranks=2,
+    weight=ExpertSpec.from_gate_shape("bf16", (2048, 4096)),
+)
+try:
+    # All ranks agree on S before each step. Inputs must have S rows.
+    for size in (128, 384, 256, 128):
+        buf = pool[size]
+        # Run dispatch, optional prefetch, expert computation and combine
+        # on this buffer before selecting another tier.
+finally:
+    for size in sorted(pool):
+        pool[size].destroy()  # Owner last, before process group teardown.
+```
+
+Use synchronous copy-out on the creating CUDA stream. Keep one step in
+flight, select tiers in the same order on all ranks, and keep each plan
+with its originating tier. The pool does not support gradients, custom
+token quotas, CUDA Graph capture, asynchronous calls or zero-copy outputs.
+
+Creation allocates all tiers up front. This can use more memory than a
+single small Buffer. Only the hidden window is shared. To compare with
+independent buffers, include each tier's private storage and window
+alignment in the measurement. See [the two-rank test](tests/test_capacity_pool.py)
+for a complete dispatch/combine example.
+
 ## Acknowledgments
 
 MoonEP draws on [DeepEP](https://github.com/deepseek-ai/DeepEP),

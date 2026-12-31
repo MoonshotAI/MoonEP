@@ -56,7 +56,7 @@ Usage:
 """
 
 from collections.abc import Sequence
-from contextlib import nullcontext, suppress
+from contextlib import ExitStack, nullcontext, suppress
 import logging
 import warnings
 
@@ -309,6 +309,8 @@ def _create_context(
     *,
     token_quotas: tuple[int, ...],
     max_token_quota: int,
+    shared_hidden: WindowTensor | None = None,
+    capacity_pool: bool = False,
 ) -> dict:
     """Pre-allocate NCCL window communication buffers and local planning scratch.
 
@@ -384,7 +386,15 @@ def _create_context(
             off = _align_up(cursor, _META_REGION_ALIGN)
             packed.append((name, off, nbytes, dtype))
             cursor = off + nbytes
-    hidden_binding = transport.allocate((NvS, H), torch.bfloat16)
+    if shared_hidden is None:
+        hidden_binding = transport.allocate((NvS, H), torch.bfloat16)
+    else:
+        # All peers address the same registered window at offset zero. Derive
+        # the prefix from this tier's padded row count, not the raw S * K.
+        prefix = shared_hidden.tensor[:NvS]
+        if shared_hidden.offset or prefix.shape != (NvS, H) or prefix.dtype != torch.bfloat16:
+            raise ValueError("shared hidden window cannot cover this capacity")
+        hidden_binding = shared_hidden.window.bind(prefix)
     try:
         meta_alloc = (transport.allocate((cursor,), torch.uint8) if meta_regions
                       else transport.allocate((meta_chunk_logical,), torch.int32))
@@ -412,10 +422,15 @@ def _create_context(
     # ================================================================
     # Local buffers
     # ================================================================
-    grid_sync_bar = torch.zeros(1, dtype=torch.int32, device=dev)
-    rank_token_quotas = torch.tensor(token_quotas, dtype=torch.int32, device=dev)
-    builder_bar = torch.zeros(2, dtype=torch.int32, device=dev)
-    singleton_cursor = torch.zeros(1, dtype=torch.int32, device=dev)
+    # A local OOM must not let peers start the next tier's collective setup.
+    with (_collective_setup(group, "Allocate capacity tier scratch") if capacity_pool else nullcontext()):
+        grid_sync_bar = torch.zeros(1, dtype=torch.int32, device=dev)
+        rank_token_quotas = torch.tensor(token_quotas, dtype=torch.int32, device=dev)
+        builder_bar = torch.zeros(2, dtype=torch.int32, device=dev)
+        singleton_cursor = torch.zeros(1, dtype=torch.int32, device=dev)
+        if rdma is None:
+            dispatch_counter = torch.zeros(1, dtype=torch.int32, device=dev)
+            combine_counter = torch.zeros(1, dtype=torch.int32, device=dev)
 
     ctx = {
         'rank': rank,
@@ -447,8 +462,8 @@ def _create_context(
         'captured_frames': {},
     }
     if rdma is None:
-        ctx['dispatch_counter'] = torch.zeros(1, dtype=torch.int32, device=dev)
-        ctx['combine_counter'] = torch.zeros(1, dtype=torch.int32, device=dev)
+        ctx['dispatch_counter'] = dispatch_counter
+        ctx['combine_counter'] = combine_counter
     return ctx
 
 
@@ -467,6 +482,77 @@ class Buffer:
     """
 
     _launch_order: LaunchOrder | None = None
+    _capacity_owner: "Buffer | None" = None
+    _capacity_stream: torch.cuda.Stream | None = None
+
+    @classmethod
+    def create_capacity_pool(
+        cls,
+        capacities: Sequence[int],
+        H: int,
+        K: int,
+        E: int,
+        num_ep_ranks: int,
+        *,
+        weight: ExpertSpec,
+        grad: ExpertSpec | None = None,
+        allocator=None,
+        group: "dist.ProcessGroup | None" = None,
+        num_sms: int | None = None,
+        token_padding: int = 128,
+        explicitly_destroy: bool = True,
+        comm_stream_priority: int = -1,
+    ) -> dict[int, "Buffer"]:
+        """Build one BF16 inference Buffer per distinct per-rank token capacity.
+
+        All ranks must supply the same capacities and use the same tier for each
+        collective. The largest Buffer owns the transport and hidden window.
+        Smaller tiers bind prefixes of that window and keep private metadata,
+        planning and scratch space. Destroy all smaller tiers before the owner,
+        in the same order on all ranks.
+
+        Only single-domain, eager, synchronous copy-out on the creating CUDA
+        stream is supported. Never use a communication buffer view as persistent
+        storage across calls to any tier.
+        """
+        _require_nccl_group(group)
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("construct capacity pools outside CUDA Graph capture")
+        # Agree before registering any windows, including when just one rank
+        # supplied invalid capacities or an unsupported expert format.
+        error = None
+        if (not isinstance(capacities, Sequence) or isinstance(capacities, (str, bytes, bytearray)) or not capacities
+                or any(type(s) is not int or s <= 0 for s in capacities)):
+            error = "capacities must be a nonempty sequence of positive integers"
+        elif grad is not None or not isinstance(weight, ExpertSpec) or weight.dtype != torch.bfloat16:
+            error = "capacity pools require BF16 inference with grad=None"
+        world = dist.get_world_size(group=group)
+        tiers = tuple(sorted(set(capacities))) if error is None else ()
+        config = (tiers, H, K, E, num_ep_ranks, num_sms, token_padding,
+                  weight.shapes if error is None else None)
+        gathered = [None] * world
+        dist.all_gather_object(gathered, config, group=group)
+        if error is not None:
+            raise ValueError(error)
+        if num_ep_ranks != world or any(other != config for other in gathered):
+            raise ValueError("all EP ranks must agree on capacity pool configuration")
+
+        kwargs = {
+            "weight": weight, "grad": grad, "group": group, "num_sms": num_sms,
+            "token_padding": token_padding, "explicitly_destroy": explicitly_destroy,
+            "comm_stream_priority": comm_stream_priority, "_capacity_stream": torch.cuda.current_stream(),
+        }
+        with ExitStack() as cleanup:
+            owner = cls(tiers[-1], H, K, E, num_ep_ranks, allocator=allocator, **kwargs)
+            cleanup.callback(owner.destroy)
+            buffers = {tiers[-1]: owner}
+            for capacity in reversed(tiers[:-1]):
+                view = cls(capacity, H, K, E, num_ep_ranks, _shared_transport=owner._transport,
+                           _capacity_owner=owner, **kwargs)
+                cleanup.callback(view.destroy)
+                buffers[capacity] = view
+            cleanup.pop_all()
+        return buffers
 
     def __init__(
         self,
@@ -490,6 +576,8 @@ class Buffer:
         allocator=None,
         _rdma_timing=None,
         _shared_transport: CommTransport | None = None,
+        _capacity_owner: "Buffer | None" = None,
+        _capacity_stream: torch.cuda.Stream | None = None,
     ):
         """Allocate and hold all communication buffers.
 
@@ -566,6 +654,8 @@ class Buffer:
         self._destroyed = False
         self._transport = None
         self._owns_transport = True
+        self._capacity_owner = _capacity_owner
+        self._capacity_stream = _capacity_stream
         self._buffer_windows: set[CommWindow] = set()
         self._expert_pools: dict[ExpertPool, WindowTensor] = {}
         existing_windows: set[CommWindow] = set()
@@ -600,6 +690,8 @@ class Buffer:
                 if not self._owns_transport
                 else set()
             )
+            if _capacity_stream is not None and self._transport.enabled:
+                raise RuntimeError("capacity pools require one NVLink domain")
             from .planning.exchange import ExchangeLayout
             from .planning.planner import RdmaPlanner
             from .rdma_prefetch import RdmaPrefetch
@@ -630,51 +722,63 @@ class Buffer:
                 meta_regions['dispatch_send'] = (dispatch_send_bytes, torch.uint8)
                 meta_regions['dispatch_recv'] = (dispatch_recv_bytes, torch.uint8)
 
+            shared_hidden = None
+            if _capacity_owner is not None:
+                if self._transport is not _capacity_owner._transport:
+                    raise ValueError("capacity tiers must share their owner's transport")
+                shared_hidden = _capacity_owner._require_ctx()['comm_windows']['hidden']
             ctx = self._ctx = _create_context(
                 S, H, K, slot_count, num_ep_ranks, num_sms, max_sms,
                 token_padding=token_padding, group=group, transport=self._transport,
                 token_quotas=normalized_quotas, max_token_quota=capacity, meta_regions=meta_regions,
+                shared_hidden=shared_hidden, capacity_pool=_capacity_stream is not None,
             )
             ctx['num_experts'] = E
             ctx['comm_arg'] = self._transport._attach_buffer(self)
-            shared_scratch = ctx['comm_windows'].pop('expert_scratch')
-            planner = RdmaPlanner._for_transport(
-                self._transport, slot_count, ctx['NvS_capacity'],
-                routing=(ctx['N'], K, ctx['NvS'], token_padding),
-                num_sms=num_sms, histogram_buffer=ctx['comm_windows']['planner_histogram'],
-                comm_arg=ctx['comm_arg'],
-            )
-            ctx['planner'] = planner
-            ctx['rdma_planner'] = planner
-            grad_reduce = (
-                RdmaGradReduce(
-                    ctx, layout.grad,
-                    scratch=shared_scratch, control=ctx['comm_windows']['reduce_control'],
+            # In a single domain, all remaining allocations are rank-local.
+            # Agree on success before any rank starts constructing another tier.
+            with (_collective_setup(group, "Initialize capacity tier operators")
+                  if _capacity_stream is not None else nullcontext()):
+                shared_scratch = ctx['comm_windows'].pop('expert_scratch')
+                planner = RdmaPlanner._for_transport(
+                    self._transport, slot_count, ctx['NvS_capacity'],
+                    routing=(ctx['N'], K, ctx['NvS'], token_padding),
+                    num_sms=num_sms, histogram_buffer=ctx['comm_windows']['planner_histogram'],
+                    comm_arg=ctx['comm_arg'],
                 )
-                if layout.grad is not None else None
-            )
-            prefetch = RdmaPrefetch(
-                ctx, layout.weight, scale_payload=layout.scale,
-                scratch=shared_scratch, control=ctx['comm_windows']['prefetch_weight_control'],
-            )
-            ctx['grad_reduce'] = grad_reduce
-            ctx['rdma_grad_reduce'] = grad_reduce
-            ctx['prefetch'] = prefetch
-            ctx['rdma_prefetch'] = prefetch
-            frame_layouts = [op.frame_layout for op in (prefetch, grad_reduce) if op is not None]
-            if self._transport.enabled:
-                ctx['rdma_dispatch'] = RdmaDispatch(
-                    ctx, frame_layouts,
-                    send=ctx['comm_windows']['dispatch_send'],
-                    recv=ctx['comm_windows']['dispatch_recv'],
+                ctx['planner'] = planner
+                ctx['rdma_planner'] = planner
+                grad_reduce = (
+                    RdmaGradReduce(
+                        ctx, layout.grad,
+                        scratch=shared_scratch, control=ctx['comm_windows']['reduce_control'],
+                    )
+                    if layout.grad is not None else None
                 )
-                ctx['rdma_combine'] = RdmaCombine(ctx, ctx['rdma_dispatch'])
-            else:
-                ctx['nvlink_dispatch'] = NvlinkDispatch(ctx, frame_layouts)
-            self._buffer_windows = set(self._transport._windows.values()) - existing_windows
-            self._comm_stream = torch.cuda.Stream(device=int(ctx['device']), priority=self.comm_stream_priority)
-            _log_context_buffer_size(ctx, self._buffer_windows)
-            self._launch_order = LaunchOrder.attach(self, resolved_group, ctx['device'])
+                prefetch = RdmaPrefetch(
+                    ctx, layout.weight, scale_payload=layout.scale,
+                    scratch=shared_scratch, control=ctx['comm_windows']['prefetch_weight_control'],
+                )
+                ctx['grad_reduce'] = grad_reduce
+                ctx['rdma_grad_reduce'] = grad_reduce
+                ctx['prefetch'] = prefetch
+                ctx['rdma_prefetch'] = prefetch
+                frame_layouts = [op.frame_layout for op in (prefetch, grad_reduce) if op is not None]
+                if self._transport.enabled:
+                    ctx['rdma_dispatch'] = RdmaDispatch(
+                        ctx, frame_layouts,
+                        send=ctx['comm_windows']['dispatch_send'],
+                        recv=ctx['comm_windows']['dispatch_recv'],
+                    )
+                    ctx['rdma_combine'] = RdmaCombine(ctx, ctx['rdma_dispatch'])
+                else:
+                    ctx['nvlink_dispatch'] = NvlinkDispatch(ctx, frame_layouts)
+                self._buffer_windows = set(self._transport._windows.values()) - existing_windows
+                self._comm_stream = torch.cuda.Stream(device=int(ctx['device']), priority=self.comm_stream_priority)
+                _log_context_buffer_size(ctx, self._buffer_windows)
+                if shared_hidden is not None:
+                    self._buffer_windows.add(shared_hidden.window)
+                self._launch_order = LaunchOrder.attach(self, resolved_group, ctx['device'])
         except BaseException:
             if self._transport is not None and not self._owns_transport:
                 self._buffer_windows = set(self._transport._windows.values()) - existing_windows
@@ -827,6 +931,9 @@ class Buffer:
         """
         if self._destroyed:
             return
+        if (self._capacity_stream is not None and self._owns_transport and self._transport is not None
+                and any(other._capacity_owner is self for other in self._transport._attached_buffers)):
+            raise RuntimeError("destroy smaller capacity tiers before the owner")
         ctx = self._ctx
         planner = ctx.get('rdma_planner') if ctx is not None else None
         if planner is not None and ctx['rdma'] is not None:
@@ -859,6 +966,8 @@ class Buffer:
             self._launch_order = None
         self._ctx = None
         self._comm_stream = None
+        self._capacity_owner = None
+        self._capacity_stream = None
         self._destroyed = True
 
     def __del__(self):
@@ -879,6 +988,18 @@ class Buffer:
                 f"MoonEP Buffer destructor failed to destroy resources: {exc!r}",
                 ResourceWarning,
             )
+
+    def _check_capacity_use(self, ctx, plan, async_finish, *, zero_copy=False):
+        if self._capacity_stream is None:
+            return
+        if async_finish or zero_copy:
+            raise ValueError("capacity pools require synchronous copy-out")
+        if torch.cuda.is_current_stream_capturing() or torch.cuda.current_stream() != self._capacity_stream:
+            raise RuntimeError("capacity pools require eager execution on the creating CUDA stream")
+        # Different S*K values can round to the same NvS. Checking the padded
+        # stride alone would permit reusing a plan with the wrong route count.
+        if plan is not None and (plan.N != ctx['N'] or plan.K != ctx['K']):
+            raise ValueError("plan does not match this capacity tier")
 
     def _launch(self, async_finish: bool, operation, *args, **kwargs) -> MoonEPHandle | None:
         order = self._launch_order
@@ -1082,6 +1203,10 @@ class Buffer:
               backward passes.
         """
         ctx = self._require_ctx()
+        if self._capacity_stream is not None:
+            self._check_capacity_use(ctx, plan, async_finish, zero_copy=zero_copy or router_weights_zero_copy)
+            if token_quotas is not None or isinstance(hidden_sh, tuple):
+                raise ValueError("capacity pools require default quotas and BF16 dispatch")
 
         if token_quotas is not None:
             if plan is not None:
@@ -1237,6 +1362,7 @@ class Buffer:
         ctx = self._require_ctx()
 
         assert isinstance(plan, MoonEPCommPlan), "Buffer.prefetch_weight: plan is required"
+        self._check_capacity_use(ctx, plan, async_finish)
         plan._check_expert_layout(ctx)
         sources, pools = self._validate_expert_pairs(
             ctx, self._expert_layout.weight,
@@ -1306,6 +1432,7 @@ class Buffer:
         ctx = self._require_ctx()
 
         assert isinstance(plan, MoonEPCommPlan), "Buffer.combine: plan is required"
+        self._check_capacity_use(ctx, plan, async_finish, zero_copy=zero_copy or router_weights_zero_copy)
         plan._check_expert_layout(ctx)
 
         assert hidden_nvsh is not None
