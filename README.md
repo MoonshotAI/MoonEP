@@ -102,6 +102,33 @@ experts first and replicas next. `run_experts` is supplied by the caller.
 For training, see the [end-to-end tests](tests/test_e2e.py) and
 [Buffer API](moonep/api.py).
 
+## Uneven BF16 input lengths
+
+When the ranks have different numbers of input tokens, keep the same
+capacity `S` on every rank. If `buf.supports_valid_tokens` is true, all
+ranks can opt in together and pass their own Python integer `T` in
+`[0, S]`. Only the first `T` rows contribute to the local histogram.
+
+```python
+# x is [S, H]. topk_ids and weights are [S, K].
+live = topk_ids[:T].reshape(-1)
+counts = torch.zeros(E, device=live.device, dtype=torch.int32)
+counts.scatter_add_(0, live.long(), torch.ones_like(live, dtype=torch.int32))
+rows, routes, cu_seqlens, plan = buf.dispatch(
+    x, weights, topk_ids, counts, num_valid_tokens=T,
+)
+```
+
+An empty source (`T=0`) still participates and can receive work. The
+planner caps each rank at `ceil(sum(T) * K / R)` routes before expert
+alignment. Use the returned `cu_seqlens` for the padded destination
+segments. Only `plan.dst[:T*K]` is defined for the source. A saved plan
+retains its length. Omit `num_valid_tokens` when reusing it. Combine
+returns the usual capacity-sized outputs with rows from `T` onward zeroed.
+
+This option requires one NVLink domain, BF16 inputs and default quotas.
+Omit it on all ranks to retain the fixed-length path.
+
 ## Per-rank `token_quotas`
 
 By default, MoonEP distributes computation evenly across ranks. With per-rank

@@ -71,8 +71,10 @@ class DispatchKernel:
         prefetch: tuple[int, tuple[int, ...]] = (),
         mx_alignment: int | None = None,
         use_pdl: bool = False,
+        valid_prefix: bool = False,
     ):
         self.use_pdl = use_pdl
+        self.valid_prefix = valid_prefix
         self.is_mxfp8 = mx_alignment is not None
         self.bulk_load = mx_alignment != 4
         self.full_arrivals = int(self.bulk_load) + (32 if self.is_mxfp8 else 0)
@@ -181,6 +183,7 @@ class DispatchKernel:
         bar: cute.Tensor,
         work_counter: cute.Tensor,
         weights_off: Int32,
+        num_tokens: Int32,
         outputs,
         stream: cuda.CUstream,
     ):
@@ -220,6 +223,7 @@ class DispatchKernel:
             bar,
             work_counter,
             weights_off,
+            num_tokens,
             _output_pointers(outputs),
         ).launch(
             grid=(self.num_sms, 1, 1),
@@ -245,16 +249,16 @@ class DispatchKernel:
         bar_tensor: cute.Tensor,
         work_counter: cute.Tensor,
         weights_off: Int32,
+        num_tokens: Int32,
         outputs,
     ):
         R = cutlass.const_expr(self.R)
         H = cutlass.const_expr(self.H)
-        S = cutlass.const_expr(self.S)
+        limit = num_tokens if cutlass.const_expr(self.valid_prefix) else self.S
         K = cutlass.const_expr(self.K)
         zero_groups = cutlass.const_expr(self.zero_groups)
         NvS = cutlass.const_expr(self.NvS)
         stages = cutlass.const_expr(self.stages)
-        num_sms = cutlass.const_expr(self.num_sms)
         num_threads = cutlass.const_expr(self.num_threads)
         H_BYTES = cutlass.const_expr(H * 2)
         zero_elems = cutlass.const_expr(self.zero_elems)
@@ -342,10 +346,10 @@ class DispatchKernel:
                 if lane == 0:
                     base = atom_add_relaxed_gpu_s32(work_ptr, Int32(self.chunk))
                 base = cute.arch.shuffle_sync(base, 0)
-                if base >= S:
+                if base >= limit:
                     claiming = cutlass.Boolean(False)
                 else:
-                    end = cutlass.min(base + Int32(self.chunk), S)
+                    end = cutlass.min(base + Int32(self.chunk), limit)
                     for s in cutlass.range(base, end, unroll=1):
                         li = step * self.pairs + pair
                         idx = li % stages
@@ -575,6 +579,7 @@ def _get_compiled(
     prefetch: tuple[int, tuple[int, ...]],
     device_index: int,
     mx_alignment: int | None,
+    valid_prefix: bool,
 ):
     smem_budget = _max_smem_per_block_optin(device_index) - 1024
     kernel = DispatchKernel(
@@ -582,7 +587,7 @@ def _get_compiled(
         NvS=NvS, num_sms=num_sms,
         with_weights=with_weights, build_plan=build_plan,
         multicast=multicast, smem_budget=smem_budget,
-        prefetch=prefetch, mx_alignment=mx_alignment,
+        prefetch=prefetch, mx_alignment=mx_alignment, valid_prefix=valid_prefix,
         use_pdl=is_pdl_supported(device_index),
     )
 
@@ -611,6 +616,7 @@ def _get_compiled(
         i32(zero_groups, 2),
         i32(1),
         i32(1),
+        Int32(0),
         Int32(0),
         outputs,
     )
@@ -722,7 +728,7 @@ def launch_dispatch(
     dispatch_compiled = _get_compiled(
         H, R, S, K, 2 * epn, NvS,
         num_sms, with_weights, build_plan, transport.lsa_multimem_enabled,
-        prefetch_cfg, device_index, mx_alignment,
+        prefetch_cfg, device_index, mx_alignment, plan.num_valid_tokens is not None,
     )
 
     dispatch_compiled(
@@ -736,5 +742,6 @@ def launch_dispatch(
         ctx['grid_sync_bar'],
         ctx['dispatch_counter'],
         int(ctx['WEIGHTS_OFF']),
+        S if plan.num_valid_tokens is None else plan.num_valid_tokens,
         outputs,
     )

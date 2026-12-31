@@ -83,4 +83,4 @@ class RdmaPlanner:
         if quotas is not None:
             self.check_token_quotas(quotas)
         return launch(self, counts, self.histogram, output=plan.rail, routing=routing, route_tensors=tensors,
-                      quotas=quotas)
+                      quotas=quotas, num_valid_tokens=plan.num_valid_tokens)

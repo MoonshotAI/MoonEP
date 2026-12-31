@@ -82,6 +82,9 @@ class MoonEPCommPlan:
     frames: dict[int, torch.Tensor] = field(default_factory=dict)
     frame_targets: torch.Tensor | None = None
     rdma: RdmaPlan | None = None
+    # N describes storage. Only the first num_valid_tokens * K destinations
+    # belong to this source when dispatch uses a variable-length prefix.
+    num_valid_tokens: int | None = None
 
     def __post_init__(self) -> None:
         N = int(self.N)
@@ -89,6 +92,11 @@ class MoonEPCommPlan:
         E = int(self.E)
         epn = ceil_div(E, R)
         NvS = int(self.NvS)
+        if self.num_valid_tokens is not None:
+            if not isinstance(self.num_valid_tokens, int) or isinstance(self.num_valid_tokens, bool):
+                raise TypeError("num_valid_tokens must be an integer or None")
+            if not 0 <= self.num_valid_tokens <= N // self.K:
+                raise ValueError("num_valid_tokens must be in [0, S]")
         assert self.dst.dtype == torch.int32 and self.dst.is_contiguous()
         assert self.dst.numel() == N
         assert self.experts_to_copy.dtype == torch.int32 and self.experts_to_copy.is_contiguous()
@@ -116,6 +124,13 @@ class MoonEPCommPlan:
         # change this stride even when the expert partition is identical.
         if self.NvS != ctx['NvS']:
             raise ValueError(f"plan NvS={self.NvS} does not match buffer NvS={ctx['NvS']}")
+        if self.num_valid_tokens is not None:
+            if self.K != ctx['K'] or self.N != ctx['S'] * ctx['K']:
+                raise ValueError("valid-token plan requires matching S and K")
+            if ctx.get('rdma') is not None:
+                raise ValueError("num_valid_tokens requires a single NVLink domain")
+            if any(q != self.N for q in ctx.get('token_quotas', ())):
+                raise ValueError("num_valid_tokens requires default token quotas")
 
     def clone(self) -> "MoonEPCommPlan":
         copies = self.experts_to_copy.clone()
@@ -156,10 +171,11 @@ class MoonEPCommPlan:
             E=self.E,
             NvS=self.NvS,
             K=self.K,
+            num_valid_tokens=self.num_valid_tokens,
         )
 
 
-def allocate_planning_outputs(ctx: dict):
+def allocate_planning_outputs(ctx: dict, *, num_valid_tokens: int | None = None):
     """Allocate a ``(MoonEPCommPlan, cu_seqlens)`` pair on the current stream.
 
     Fresh planning fills ``plan.dst``, ``plan.experts_to_copy``, ``cu_seqlens``
@@ -208,6 +224,7 @@ def allocate_planning_outputs(ctx: dict):
         E=real,
         NvS=NvS,
         K=K,
+        num_valid_tokens=num_valid_tokens,
     )
     if 'nvlink_dispatch' in ctx:
         plan = ctx['nvlink_dispatch'].make_plan(plan)
@@ -259,6 +276,8 @@ def launch_planning(
     """Fill the caller's planning outputs in place (unified NVLink & RDMA)."""
     _check_planning_outputs(ctx, cu_seqlens, plan)
     _check_dedup_encoding_bounds(ctx)
+    if plan.num_valid_tokens is not None and token_quotas is not None:
+        raise ValueError("num_valid_tokens requires default token quotas")
     planner = ctx.get('planner') or ctx.get('rdma_planner')
     if planner is None:
         raise ValueError('fresh planning needs a supported CUDA placement shape')

@@ -1,11 +1,12 @@
 """
 MoonEP Top-level API.
 
-Each of R EP ranks routes S input tokens to K experts per token. E is the
+Each of R EP ranks routes up to S input tokens to K experts per token. E is the
 total number of experts, epn = ceil(E/R) is the number of replica slots per
 rank, H is the hidden size and H' is the expert FFN intermediate size.
 
 By default each rank receives exactly S*K routed rows before padding.
+With num_valid_tokens=T, each rank receives at most ceil(sum(T)*K/R) such rows.
 With custom token_quotas, rank r receives at most q[r] such rows.
 For C = buffer.max_token_quota and p = token_padding, the dispatch output
 capacity on every rank is NvS = align_up(C + 2 * epn * (p - 1), p).
@@ -691,6 +692,12 @@ class Buffer:
         return self._require_ctx()['rdma'] is not None
 
     @property
+    def supports_valid_tokens(self) -> bool:
+        """Whether this Buffer can dispatch a BF16 prefix with default quotas."""
+        ctx = self._require_ctx()
+        return ctx['rdma'] is None and ctx['token_quotas'] == (ctx['N'],) * ctx['R']
+
+    @property
     def num_sms(self) -> int:
         return self._require_ctx()['num_sms']
 
@@ -980,11 +987,18 @@ class Buffer:
         else:
             # The prologue mutates zero-copy inputs. Validate the selected
             # communication kernel first so a failed launch can be retried.
-            compiled, args = prepare_combine(ctx, hidden_sh, plan.dst, route_weights_sk)
+            compiled, args = prepare_combine(
+                ctx, hidden_sh, plan.dst, route_weights_sk, num_valid_tokens=plan.num_valid_tokens,
+            )
             launch_combine_prologue(
                 ctx, plan, hidden_in=hidden_in, weights_in=weights_in,
             )
             compiled(*args)
+            # Define the unused suffix on the gather stream, including for async handles.
+            if plan.num_valid_tokens is not None and plan.num_valid_tokens < ctx['S']:
+                hidden_sh[plan.num_valid_tokens:].zero_()
+                if route_weights_sk is not None:
+                    route_weights_sk[plan.num_valid_tokens:].zero_()
 
     def _run_reduce_grad_on_current_stream(
         self,
@@ -1009,6 +1023,7 @@ class Buffer:
         async_finish: bool = False,
         *,
         token_quotas: torch.Tensor | None = None,
+        num_valid_tokens: int | None = None,
         zero_copy: bool = False,
         router_weights_zero_copy: bool = False,
     ):
@@ -1024,8 +1039,9 @@ class Buffer:
                 Keep them separate from the communication window and
                 unmodified until dispatch finishes. One scale per
                 32 channels, padded to [ceil(S/128)*128, ceil(H/128)*4].
-                All ranks must use the same format in each call. Plans are
-                reusable across formats. MXFP8 requires zero_copy=False.
+                All ranks must use the same format in each call. Only plans
+                built without num_valid_tokens are reusable across formats.
+                MXFP8 requires zero_copy=False.
             route_weights_sk: [S, K] fp32 routing weights. On each call,
                 all ranks must pass a tensor or all must pass None to skip
                 routing weights.
@@ -1033,6 +1049,13 @@ class Buffer:
                 is None.
             tokens_per_expert: [E] int32 local token count per expert;
                 required when ``plan`` is None.
+            num_valid_tokens: optional number of live source tokens T in
+                [0, S]. For a fresh BF16 dispatch on one NVLink domain, all
+                ranks must opt in together and pass their own T. Keep the
+                input shapes and count only topk_experts_sk[:T] in the
+                histogram. Even T=0 participates and can receive work.
+                Omit on plan reuse. Requires the default token quotas.
+                A CUDA graph captures this Python integer by value.
             plan: saved MoonEPCommPlan to reuse — planning is skipped and
                 ``topk_experts_sk`` / ``tokens_per_expert`` are ignored. This
                 is the combine bwd path: re-dispatching ``grad_output_sh``
@@ -1083,6 +1106,15 @@ class Buffer:
         """
         ctx = self._require_ctx()
 
+        if num_valid_tokens is not None:
+            if plan is not None:
+                raise ValueError("num_valid_tokens cannot override a saved plan")
+            if token_quotas is not None or not self.supports_valid_tokens:
+                raise ValueError("num_valid_tokens requires one NVLink domain and default token quotas")
+        if isinstance(hidden_sh, tuple) and (
+            num_valid_tokens is not None or (plan is not None and plan.num_valid_tokens is not None)
+        ):
+            raise ValueError("num_valid_tokens requires BF16 dispatch")
         if token_quotas is not None:
             if plan is not None:
                 raise ValueError("token_quotas cannot override a saved plan")
@@ -1093,7 +1125,10 @@ class Buffer:
             assert topk_experts_sk.dtype == torch.int32 and topk_experts_sk.numel() == int(ctx['N'])
             assert tokens_per_expert.dtype == torch.int32
             assert tokens_per_expert.numel() == ctx['num_experts'] and tokens_per_expert.is_contiguous()
-            plan, cu_seqlens = allocate_planning_outputs(ctx)
+            if num_valid_tokens is None:
+                plan, cu_seqlens = allocate_planning_outputs(ctx)
+            else:
+                plan, cu_seqlens = allocate_planning_outputs(ctx, num_valid_tokens=num_valid_tokens)
             if ctx.get('rdma') is not None:
                 plan = ctx['rdma_dispatch'].make_plan(plan)
             planning_args = (topk_experts_sk, tokens_per_expert, cu_seqlens, token_quotas)
@@ -1267,7 +1302,8 @@ class Buffer:
         router_weights_zero_copy: bool = False,
     ):
         """combine fwd: gather expert outputs from the NVL buffer and K-sum
-        back to token-major [S, H].
+        back to token-major [S, H]. For a valid-prefix plan, returned hidden
+        states and any returned route weights are zero beyond this rank's T.
 
         Also serves as dispatch bwd: combining ``grad_hidden_nvsh`` sums each
         token's K dispatched grad copies back to its token-major grad. All ranks
