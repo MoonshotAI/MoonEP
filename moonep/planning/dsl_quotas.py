@@ -91,7 +91,7 @@ class QuotaStages(PlanShape):
             rd[LENGTH, r] = 0
 
     @cute.jit
-    def prepare(self, sp, rd, ed, bd, quota, ctrl):
+    def prepare(self, sp, rd, ed, bd, quota, ctrl, valid_prefix: cutlass.Constexpr = False):
         tid = cute.arch.thread_idx()[0]
         lane = cute.arch.lane_idx()
         warp = cute.arch.warp_idx()
@@ -141,6 +141,18 @@ class QuotaStages(PlanShape):
         if ((invalid != 0) | (wide_total > wide_quota) | (wide_quota > Int64(INF))
                 | (Int64(peak_quota) * (self.R - 1) > wide_quota)):
             device_trap()
+        if cutlass.const_expr(valid_prefix):
+            # All ranks already know the sum of the live histograms. Bound the
+            # load by its rounded-up mean and let the usual trim handle the remainder.
+            target = Int32((wide_total + self.R - 1) // self.R)
+            wide_quota = Int64(target) * self.R
+            for tile in cutlass.range_constexpr(tiles):
+                r = tile * self.T + tid
+                if r < self.R:
+                    delta = rtab[3, r] + rtab[2, r] - target
+                    rtab[0, r] = max(0, -delta)
+                    rtab[2, r], rtab[3, r] = target, delta
+                    rd[CAP, r], rd[DELTA, r] = target, delta
         slack = Int32(wide_quota - wide_total)
         cute.arch.sync_threads()
         if slack > 0:

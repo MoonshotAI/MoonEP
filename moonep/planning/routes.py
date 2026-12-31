@@ -10,13 +10,14 @@ from .dsl_common import KEPT, LENGTH, matrix, pop_count, warp_prefix, write_rank
 
 
 class TokenRoutes:
-    def __init__(self, ranks, width, experts, plan_blocks, plan_threads, routing, shards):
+    def __init__(self, ranks, width, experts, plan_blocks, plan_threads, routing, shards, valid_prefix=False):
         self.R, self.L, self.E = ranks, width, experts
         self.S, self.D = experts // ranks, ranks // width
         if plan_blocks < 4:
             raise ValueError(f"RDMA planning requires at least 4 CTAs, got {plan_blocks}")
         self.ctas, self.T, self.W = plan_blocks, plan_threads, plan_threads // 32
         self.N, self.K, self.NvS, self.padding = routing[:4]
+        self.valid_prefix = valid_prefix
         self.expert_bits = (experts - 1).bit_length()
         self.expert_mask = (1 << self.expert_bits) - 1
         self.shards = shards
@@ -47,11 +48,14 @@ class TokenRoutes:
         self.exchange = ExchangeLayout(ranks, width, experts)
 
     @cute.jit
-    def local_ordinals(self, sp, route, topk, dst, blocks: cutlass.Constexpr, reserved: cutlass.Constexpr):
+    def local_ordinals(self, sp, route, topk, dst, blocks: cutlass.Constexpr, reserved: cutlass.Constexpr,
+                       num_routes):
         bid, tid = cute.arch.block_idx()[0], cute.arch.thread_idx()[0]
         warp, lane = cute.arch.warp_idx(), cute.arch.lane_idx()
         hist = matrix(sp, 0, self.W, self.E + 1)
         tiles = matrix(route[2], 0, self.tiles, self.E)
+        # Empty tiles must still publish zero counts for the shared prefix scan.
+        limit = num_routes if cutlass.const_expr(self.valid_prefix) else self.N
         for tile in cutlass.range(bid - reserved, self.tiles, blocks - reserved):
             for e in cutlass.range(lane, self.E, 32):
                 hist[warp, e] = 0
@@ -61,7 +65,7 @@ class TokenRoutes:
             for j in cutlass.range_constexpr(self.items):
                 i = tile * self.tile + (warp * self.items + j) * 32 + lane
                 e = Int32(self.E)
-                if i < self.N:
+                if i < limit:
                     expert = topk[i]
                     if Uint32(expert) >= Uint32(self.shards.experts):
                         device_trap()
@@ -87,7 +91,7 @@ class TokenRoutes:
             cute.arch.sync_threads()
             for j in cutlass.range_constexpr(self.items):
                 i = tile * self.tile + (warp * self.items + j) * 32 + lane
-                if i < self.N:
+                if i < limit:
                     ordinal = within[j] + hist[warp, labels[j]]
                     dst[i] = (ordinal << self.expert_bits) | labels[j]
             cute.arch.sync_threads()
@@ -190,10 +194,12 @@ class TokenRoutes:
             self._stripe_batch(s_counts, s_tiles, dst, base + quads * 4 * self.T + tid, self.T, rem)
 
     @cute.jit
-    def stripe(self, sp, counts, workspace, dst, blocks: cutlass.Constexpr, reserved: cutlass.Constexpr):
+    def stripe(self, sp, counts, workspace, dst, blocks: cutlass.Constexpr, reserved: cutlass.Constexpr,
+               num_routes):
         bid, tid = cute.arch.block_idx()[0], cute.arch.thread_idx()[0]
         # At four or more items, tile sizing already fills over 3/4 of a wave.
-        use_smem = cutlass.const_expr(self.tiles >= blocks - reserved or self.items >= 4)
+        # The unrolled vector path assumes the whole tile was initialized.
+        use_smem = cutlass.const_expr(not self.valid_prefix and (self.tiles >= blocks - reserved or self.items >= 4))
         if cutlass.const_expr(use_smem):
             if bid - reserved < self.tiles:
                 tiles = matrix(workspace, 0, self.tiles, self.E)
@@ -223,7 +229,8 @@ class TokenRoutes:
                                     dst[i] = self._stripe_entry(s_counts, s_tiles, dst[i])
                     cute.arch.sync_threads()
         else:
-            for i in cutlass.range((bid - reserved) * self.T + tid, self.N, (blocks - reserved) * self.T):
+            limit = num_routes if cutlass.const_expr(self.valid_prefix) else self.N
+            for i in cutlass.range((bid - reserved) * self.T + tid, limit, (blocks - reserved) * self.T):
                 tile_row = cute.make_tensor(workspace + (i // self.tile) * self.E, cute.make_layout(self.E))
                 dst[i] = self._stripe_entry(counts, tile_row, dst[i])
 
@@ -402,7 +409,7 @@ class TokenRoutes:
             dst[base + k * stride] = canonical_destination(raw, raw // self.NvS, lane, group_size, self.R)
 
     @cute.jit
-    def destinations(self, sp, workspace, topk, dst):
+    def destinations(self, sp, workspace, topk, dst, num_routes):
         tid, bid = cute.arch.thread_idx()[0], cute.arch.block_idx()[0]
         lane, warp = cute.arch.lane_idx(), cute.arch.warp_idx()
         p = workspace + self.tiles * self.E
@@ -424,7 +431,7 @@ class TokenRoutes:
         group_size = cutlass.const_expr(1 << (self.K - 1).bit_length())
         per_warp = cutlass.const_expr(32 // group_size)
         choice = lane % group_size
-        if cutlass.const_expr(self.K == group_size and group_size <= 32):
+        if cutlass.const_expr(not self.valid_prefix and self.K == group_size and group_size <= 32):
             stride = cutlass.const_expr(self.ctas * self.T)
             full_rounds = cutlass.const_expr(self.N // stride)
             quads = cutlass.const_expr(full_rounds // 4)
@@ -449,9 +456,10 @@ class TokenRoutes:
                 if active:
                     dst[i] = encoded
         else:
-            for base in cutlass.range((bid * self.W + warp) * per_warp, self.N // self.K, self.ctas * self.W * per_warp):
+            tokens = num_routes // self.K if cutlass.const_expr(self.valid_prefix) else self.N // self.K
+            for base in cutlass.range((bid * self.W + warp) * per_warp, tokens, self.ctas * self.W * per_warp):
                 token = base + lane // group_size
-                active = (choice < self.K) & (token < self.N // self.K)
+                active = (choice < self.K) & (token < tokens)
                 peer, raw = Int32(-1), Int32(0)
                 if active:
                     i = token * self.K + choice

@@ -105,7 +105,7 @@ def wait_for_counts(ready, tid):
 
 class RdmaPlanningKernel(QuotaStages, HistogramExchange):
     def __init__(self, *shape, routing, gin_teams=None, real_experts=None, num_sms=None, device_index=None,
-                 use_pdl=False):
+                 use_pdl=False, valid_prefix=False):
         self.use_pdl = use_pdl
         experts = shape[2]
         # The histogram and the concurrent domain solvers reuse the same SMEM.
@@ -119,7 +119,7 @@ class RdmaPlanningKernel(QuotaStages, HistogramExchange):
         plan_threads = 512 if (16 * (experts + 1) <= budget and routing[0] >= 16384) else 256
         super().__init__(*shape, blocks=num_sms, threads=plan_threads)
         self.shards = _ExpertShards(self.E if real_experts is None else real_experts, self.R)
-        self.tokens = TokenRoutes(self.R, self.L, self.E, self.ctas, self.T, routing, self.shards)
+        self.tokens = TokenRoutes(self.R, self.L, self.E, self.ctas, self.T, routing, self.shards, valid_prefix)
         # Only the solver CTAs place domains and overlap the GIN flush.
         self.solve_stage = ReceiptStages(
             *shape, blocks=self.tokens.solver_blocks, threads=self.T, gin_teams=gin_teams,
@@ -139,10 +139,11 @@ class RdmaPlanningKernel(QuotaStages, HistogramExchange):
 
     @cute.jit
     def __call__(self, src, quotas, global_counts, scratch, bar, alloc, copies, comm, window, window_offset: Int64,
-                 epoch, route, stream):
+                 epoch, route, num_routes: Int32, stream):
         network = (as_comm(comm), as_window(window), epoch.iterator, window_offset)
         self.kernel(src.iterator, quotas.iterator, global_counts.iterator, scratch.iterator, bar.iterator, alloc.iterator,
-                    copies.iterator, network, (_token_order(route[0]), *(t.iterator for t in route[1:]))).launch(
+                    copies.iterator, network, (_token_order(route[0]), *(t.iterator for t in route[1:])),
+                    num_routes).launch(
             grid=(self.ctas, 1, 1),
             block=(self.T, 1, 1),
             smem=4 * self.smem_words,
@@ -153,7 +154,7 @@ class RdmaPlanningKernel(QuotaStages, HistogramExchange):
         )
 
     @cute.kernel
-    def kernel(self, src_p, qp, gp, p, bar, ap, cp, network, route):
+    def kernel(self, src_p, qp, gp, p, bar, ap, cp, network, route, num_routes: Int32):
         tid = cute.arch.thread_idx()[0]
         bid = cute.arch.block_idx()[0]
         src = cute.make_tensor(src_p, cute.make_layout(self.shards.experts))
@@ -171,7 +172,7 @@ class RdmaPlanningKernel(QuotaStages, HistogramExchange):
         if bid < blocks:
             self.solve_blocks(sp, bar, state, slots, copies, counts, src, quotas, network, route, blocks)
         else:
-            self.token_blocks(sp, bar, route, topk, dst, network, blocks)
+            self.token_blocks(sp, bar, route, topk, dst, network, blocks, num_routes)
         grid_sync(bar, Int32(self.ctas), tid)
         # All cross-rank exchanges and grid barriers are complete; destinations
         # is purely local, so dispatch can overlap its launch and SMEM setup.
@@ -181,7 +182,7 @@ class RdmaPlanningKernel(QuotaStages, HistogramExchange):
             ready = cute.make_tensor(bar + 3, cute.make_layout(1))
             ready[0] = 0
         phase = iket.range_start("plan.destinations")
-        self.tokens.destinations(sp, route[2], topk, dst)
+        self.tokens.destinations(sp, route[2], topk, dst, num_routes)
         iket.range_end(phase)
 
     @cute.jit
@@ -237,7 +238,7 @@ class RdmaPlanningKernel(QuotaStages, HistogramExchange):
                 sequence = cute.make_tensor(network[2], cute.make_layout(1))
                 sequence[0] = epoch
             phase = iket.range_start("plan.quotas")
-            self.prepare(sp, rd, ed, bd, q, ctrl)
+            self.prepare(sp, rd, ed, bd, q, ctrl, self.tokens.valid_prefix)
             if cutlass.const_expr(self.D > 1):
                 if ctrl[NQ] < 0:
                     self.domain_quotas(sp, rd, ed, bd, q, ctrl)
@@ -248,10 +249,10 @@ class RdmaPlanningKernel(QuotaStages, HistogramExchange):
         self.tokens.layout(sp, solver_bar, state, slots, copies, network[0].rank, route, blocks)
 
     @cute.jit
-    def token_blocks(self, sp, bar, route, topk, dst, network, blocks: cutlass.Constexpr):
+    def token_blocks(self, sp, bar, route, topk, dst, network, blocks: cutlass.Constexpr, num_routes):
         tid = cute.arch.thread_idx()[0]
         phase = iket.range_start("plan.ordinals")
-        self.tokens.local_ordinals(sp, route, topk, dst, self.ctas, blocks)
+        self.tokens.local_ordinals(sp, route, topk, dst, self.ctas, blocks, num_routes)
         if cute.arch.block_idx()[0] == blocks:
             wait_for_counts(bar + 3, tid)
             if cutlass.const_expr(self.D > 1):
@@ -270,16 +271,16 @@ class RdmaPlanningKernel(QuotaStages, HistogramExchange):
         base = self.result_base(network[1], network[3])
         totals = cute.make_tensor(base + self.exchange.results + 3 * bank * self.exchange.stride,
                                   cute.make_layout(self.E))
-        self.tokens.stripe(sp, totals, route[2], dst, self.ctas, blocks)
+        self.tokens.stripe(sp, totals, route[2], dst, self.ctas, blocks, num_routes)
         iket.range_end(phase)
 
 
 @functools.lru_cache(None)
 def compile_plan(ranks, width, experts, capacity, gin_teams, multicast, device_index, routing, real_experts=None,
-                 num_sms=None):
+                 num_sms=None, valid_prefix=False):
     k = RdmaPlanningKernel(ranks, width, experts, capacity, multicast, routing=routing, gin_teams=gin_teams,
                            real_experts=real_experts, num_sms=num_sms, device_index=device_index,
-                           use_pdl=is_pdl_supported(device_index))
+                           use_pdl=is_pdl_supported(device_index), valid_prefix=valid_prefix)
 
     def i32(*shape):
         return fake_tensor(Int32, shape, assumed_align=4)
@@ -290,25 +291,30 @@ def compile_plan(ranks, width, experts, capacity, gin_teams, multicast, device_i
     route = (topk, i32(n), i32(k.tokens.words), cu, i32(2 * k.S, 2), i32(nvs), i32(2))
     return compile_kernel(k, i32(k.shards.experts), i32(ranks), i32(experts), i32(k.words), i32(4), i32(ranks, 2 * k.S),
                           i32(ranks, k.S), fake_comm(), Int64(0), Int64(0),
-                          fake_tensor(Int64, (1,), assumed_align=8), route)
+                          fake_tensor(Int64, (1,), assumed_align=8), route, Int32(0))
 
 
-def launch(planner, counts, histogram, *, output, routing, route_tensors, quotas=None):
+def launch(planner, counts, histogram, *, output, routing, route_tensors, quotas=None, num_valid_tokens=None):
     with torch.cuda.device(counts.device):
-        return _launch_on_device(planner, counts, histogram, output, routing, route_tensors, quotas=quotas)
+        return _launch_on_device(planner, counts, histogram, output, routing, route_tensors,
+                                 quotas=quotas, num_valid_tokens=num_valid_tokens)
 
 
-def _launch_on_device(planner, counts, histogram, output, routing, route_tensors, quotas=None):
+def _launch_on_device(planner, counts, histogram, output, routing, route_tensors, quotas=None, num_valid_tokens=None):
     r, e = output.experts_to_copy.shape[0], histogram.experts
     if histogram.comm_arg is None:
         raise RuntimeError("RDMA histogram has been closed")
     if quotas is None:
         quotas = planner.default_quotas
+    # Specialize on the mode, not on each batch length. Keep the capacity-sized workspace.
+    valid_prefix = num_valid_tokens is not None
+    num_routes = num_valid_tokens * routing[1] if valid_prefix else routing[0]
     native = compile_plan(r, output.domain_size, e, planner.capacity, histogram.gin_teams,
-                          histogram.transport.lsa_multimem_enabled, counts.device.index, routing, counts.numel(), planner.num_sms)
+                          histogram.transport.lsa_multimem_enabled, counts.device.index, routing,
+                          counts.numel(), planner.num_sms, valid_prefix)
 
     tensors = (counts, quotas, planner.global_counts, planner.workspace, planner.barrier,
                output.slot_counts, output.experts_to_copy)
     native(*tensors, histogram.comm_arg, histogram.buffer.window_handle,
-           int(histogram.buffer.offset), histogram.epoch, route_tensors)
+           int(histogram.buffer.offset), histogram.epoch, route_tensors, num_routes)
     return output

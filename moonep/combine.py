@@ -84,8 +84,10 @@ class CombineKernel:
         smem_budget: int,
         multicast: bool = False,
         use_pdl: bool = False,
+        valid_prefix: bool = False,
     ):
         self.use_pdl = use_pdl
+        self.valid_prefix = valid_prefix
         self.H = H
         self.R = R
         self.S = S
@@ -193,6 +195,7 @@ class CombineKernel:
         work_counter: cute.Tensor,  # int32 [1] dynamic chunk work counter
         # Scalars
         weights_off: Int32,
+        num_tokens: Int32,
         stream: cuda.CUstream,
     ):
         H = cutlass.const_expr(self.H)
@@ -229,6 +232,7 @@ class CombineKernel:
             bar,
             work_counter,
             weights_off,
+            num_tokens,
         ).launch(
             grid=(self.num_sms, 1, 1),
             block=(self.num_threads, 1, 1),
@@ -265,9 +269,11 @@ class CombineKernel:
         bar_tensor: cute.Tensor,
         work_counter: cute.Tensor,
         weights_off: Int32,
+        num_tokens: Int32,
     ):
         H = cutlass.const_expr(self.H)
         S = cutlass.const_expr(self.S)
+        limit = num_tokens if cutlass.const_expr(self.valid_prefix) else S
         K = cutlass.const_expr(self.K)
         NvS = cutlass.const_expr(self.NvS)
         stages_l = cutlass.const_expr(self.stages_l)
@@ -421,10 +427,10 @@ class CombineKernel:
                         cute.arch.mbarrier_arrive(chunk_full + slot)
                     base = cute.arch.shuffle_sync(base, 0)
                     c_step += Int32(1)
-                    if base >= S:
+                    if base >= limit:
                         claiming = cutlass.Boolean(False)
                     else:
-                        end = cutlass.min(base + Int32(chunk), S)
+                        end = cutlass.min(base + Int32(chunk), limit)
                         for s in cutlass.range(base, end, unroll=1):
                             sK = s * K
                             for k in cutlass.range(K, unroll=1):
@@ -481,10 +487,10 @@ class CombineKernel:
                 while running:
                     base = self._recv_chunk(chunk_full, chunk_empty, chunk_base, chunk_off, c_step, lane_tid)
                     c_step += Int32(1)
-                    if base >= S:
+                    if base >= limit:
                         running = cutlass.Boolean(False)
                     else:
-                        end = cutlass.min(base + Int32(chunk), S)
+                        end = cutlass.min(base + Int32(chunk), limit)
                         for s in cutlass.range(base, end, unroll=1):
                             sK = s * K
 
@@ -549,10 +555,10 @@ class CombineKernel:
                 while running:
                     base = self._recv_chunk(chunk_full, chunk_empty, chunk_base, chunk_off, c_step, lane_tid)
                     c_step += Int32(1)
-                    if base >= S:
+                    if base >= limit:
                         running = cutlass.Boolean(False)
                     else:
-                        end = cutlass.min(base + Int32(chunk), S)
+                        end = cutlass.min(base + Int32(chunk), limit)
                         for s in cutlass.range(base, end, unroll=1):
                             out_pipes[ln].consumer_wait(use_state)
 
@@ -594,7 +600,7 @@ class CombineKernel:
                 w_warp = warp_idx - Int32(self.weight_warp)
                 cta_tpb = cutlass.const_expr((S + self.num_sms - 1) // self.num_sms)
                 cta_s_beg = bidx * cta_tpb
-                cta_s_end = cutlass.min(cta_s_beg + cta_tpb, S)
+                cta_s_end = cutlass.min(cta_s_beg + cta_tpb, limit)
                 cta_n_tok = cutlass.max(cta_s_end - cta_s_beg, Int32(0))
                 sk_base = cta_s_beg * K
                 sk_total = cta_n_tok * K
@@ -640,13 +646,14 @@ def _get_compiled(
     with_weights: bool,
     multicast: bool,
     device_index: int,
+    valid_prefix: bool,
 ):
     smem_budget = _max_smem_per_block_optin(device_index) - 1024
     kernel = CombineKernel(
         H=H, R=R, S=S, K=K, NvS=NvS,
         num_sms=num_sms,
         with_weights=with_weights, smem_budget=smem_budget,
-        multicast=multicast, use_pdl=is_pdl_supported(device_index),
+        multicast=multicast, use_pdl=is_pdl_supported(device_index), valid_prefix=valid_prefix,
     )
 
     compiled = compile_kernel(
@@ -661,6 +668,7 @@ def _get_compiled(
         fake_tensor(Int32, (1,)),
         fake_tensor(Int32, (1,)),
         Int32(0),
+        Int32(0),
     )
     check_dynamic_smem(compiled, kernel._smem_bytes(H, kernel.stages_l), "NVLink combine")
     return compiled
@@ -671,6 +679,8 @@ def prepare_combine(
     output_sh,
     dst,
     output_sk=None,
+    *,
+    num_valid_tokens: int | None = None,
 ):
     """Validate the configuration and bind the kernel before any in-place prologue.
 
@@ -687,6 +697,7 @@ def prepare_combine(
         output_sk: [S, K] fp32 buffer to receive gathered route weights, or
             None to skip the weights gather (the kernel ignores the
             placeholder Tensor argument when with_weights=False).
+        num_valid_tokens: only gather the first T tokens for this source.
     """
     transport = ctx['transport']
     transport._check_live()
@@ -712,7 +723,7 @@ def prepare_combine(
 
     compiled = _get_compiled(
         H, R, S, K, NvS,
-        num_sms, with_weights, transport.lsa_multimem_enabled, device_index,
+        num_sms, with_weights, transport.lsa_multimem_enabled, device_index, num_valid_tokens is not None,
     )
 
     return compiled, (
@@ -722,10 +733,14 @@ def prepare_combine(
         ctx['comm_windows']['meta'].window_handle,
         dst, ctx['grid_sync_bar'], ctx['combine_counter'],
         int(ctx['WEIGHTS_OFF']),
+        S if num_valid_tokens is None else num_valid_tokens,
     )
 
 
 def launch_combine(ctx: dict, output_sh, dst, output_sk=None):
-    """Launch the communication kernel on inputs already staged by the caller."""
+    """Gather a full S*K destination table on already staged inputs.
+
+    Use Buffer.combine for prefix plans so their source length is preserved.
+    """
     compiled, args = prepare_combine(ctx, output_sh, dst, output_sk)
     compiled(*args)
